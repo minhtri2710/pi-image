@@ -1,0 +1,33 @@
+{
+  "name": "pi-image",
+  "version": "1.0.0",
+  "description": "Pi extension: finds each provider's image models by pattern, and adds a generate_image tool with its own image model.",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "@types/node": "^22.19.0",
+    "typebox": "1.4.7",
+    "typescript": "^7.0.2"
+  },
+  "scripts": {
+    "test": "node --test *.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
