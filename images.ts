@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent } from "@earendil-works/pi-ai";
 
 /** Image models call `/images/generations` (or `/images/edits` with input images); chat models call `/chat/completions`. */
@@ -39,8 +40,11 @@ export function readConfig(file: string): Config {
   return { ...(typeof raw.model === "string" ? { model: raw.model } : {}), models };
 }
 
+/** Written beside the file and renamed over it, so a crash or a second Pi never leaves half a file. */
 export function writeConfig(file: string, config: Config) {
-  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx" });
+  renameSync(temporary, file);
 }
 
 /** Providers a scan asks: with credentials and an OpenAI-style chat API, and no image models of their own. */

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -93,4 +93,18 @@ test("generateImages sends the key, and reports HTTP errors and empty answers wi
   assert.deepEqual([failed.stopReason, failed.errorMessage], ["error", "nope"]);
   const empty = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, { fetch: (async () => new Response("{}")) as typeof fetch });
   assert.match(empty.errorMessage ?? "", /returned no image/);
+});
+
+test("input images: only regular files whose bytes match their extension", async (t) => {
+  const { readImage } = await import("./index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pi-image-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+  writeFileSync(join(dir, "ok.png"), png);
+  writeFileSync(join(dir, "fake.png"), "secret=1");
+  assert.deepEqual(readImage(dir, "ok.png"), { type: "image", mimeType: "image/png", data: png.toString("base64") });
+  assert.throws(() => readImage(dir, "fake.png"), /contents are not image\/png/);
+  assert.throws(() => readImage(dir, "."), /not a png/);
+  mkdirSync(join(dir, "d.png"));
+  assert.throws(() => readImage(dir, "d.png"), /not a regular file/);
 });

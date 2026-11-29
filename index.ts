@@ -1,7 +1,7 @@
-import { readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -10,6 +10,24 @@ import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, candidates, choiceOf, choose
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const configFile = () => join(getAgentDir(), CONFIG_FILE);
+
+const MAX_INPUT = 20 * 1024 * 1024;
+/** An input image: a regular file (not a pipe that would block), at most 20 MiB, whose bytes start like the image its name says. */
+export function readImage(cwd: string, path: string): ImageContent {
+  const file = resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
+  const mimeType = MIME[extname(file).toLowerCase()];
+  if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
+  const info = statSync(file);
+  if (!info.isFile()) throw new Error(`${path}: not a regular file`);
+  if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
+  const data = readFileSync(file);
+  if (sniff(data) !== mimeType) throw new Error(`${path}: its contents are not ${mimeType}`);
+  return { type: "image", mimeType, data: data.toString("base64") };
+}
+const sniff = (data: Buffer) => data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? "image/png"
+  : data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff ? "image/jpeg"
+  : data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP" ? "image/webp"
+  : /^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1")) ? "image/gif" : undefined;
 
 /** The ids a provider's `/models` lists, with the provider's own credentials. */
 async function listModelIds(ctx: ExtensionContext, provider: string, signal: AbortSignal) {
@@ -29,8 +47,7 @@ async function listModelIds(ctx: ExtensionContext, provider: string, signal: Abo
 /** Each provider's image ids, asked in parallel; a provider that fails is reported and left out. */
 async function scan(ctx: ExtensionContext) {
   const available = await ctx.modelRegistry.getAvailableOfType("chat");
-  // Our own registrations do not count as a provider's own image models.
-  const withImages = new Set(ctx.modelRegistry.getModelsOfType("image").filter((model) => model.api !== IMAGES_API && model.api !== CHAT_API).map((model) => model.provider));
+  const withImages = new Set(ctx.modelRegistry.getModelsOfType("image").map((model) => model.provider));
   const found: Record<string, string[]> = {};
   const failed: string[] = [];
   await Promise.all(scanTargets(available, withImages).map(async (provider) => {
@@ -43,8 +60,10 @@ async function scan(ctx: ExtensionContext) {
 class ImageModelView {
   private border: DynamicBorder;
   private list: SettingsList;
-  constructor(private hint: string, items: Record<string, Kind>, config: Config, rows: number, border: (text: string) => string, onChange: (key: string, kind: Kind, choice: Choice) => void, done: () => void) {
+  private hint: string;
+  constructor(hint: string, items: Record<string, Kind>, config: Config, rows: number, border: (text: string) => string, onChange: (key: string, kind: Kind, choice: Choice) => void, done: () => void) {
     this.border = new DynamicBorder(border);
+    this.hint = hint;
     const entries = Object.entries(items).map(([key, kind]) => ({ id: key, label: key, description: kind === "chat" ? "Answers on /chat/completions" : "Answers on /images/generations and /images/edits", currentValue: choiceOf(config, key), values: ["off", "on", "default"] }));
     this.list = new SettingsList(entries, Math.max(5, Math.min(entries.length, rows - 8)), getSettingsListTheme(), (key, value) => onChange(key, items[key], value as Choice), done, { enableSearch: true });
   }
@@ -58,50 +77,49 @@ class ImageModelView {
   invalidate() { this.list.invalidate(); }
 }
 
+/** Saved models are listed under this provider, keyed `source/id`, so pi-image never replaces or drops a real provider's registration. */
+export const PROVIDER = "pi-image";
+
 export default function (pi: ExtensionAPI) {
   let config: Config = { models: {} };
-  /** Providers we registered image models for, so one whose models are all turned off gets its own list back. */
-  const registered = new Set<string>();
+  /** Set when pi-image.json did not load: /image-model then refuses to overwrite the user's file. */
+  let loadError: string | undefined;
+  /** The latest session's registry: each generation takes the source provider's credentials from it at request time. */
+  let registry: ExtensionContext["modelRegistry"] | undefined;
 
-  /** Registers the saved models next to each provider's chat models. No network: the scan is only in /image-model. */
-  function apply(ctx: ExtensionContext) {
-    const byProvider = new Map<string, [string, Kind][]>();
-    for (const [key, kind] of Object.entries(config.models)) {
-      const { provider, id } = splitKey(key);
-      byProvider.set(provider, [...(byProvider.get(provider) ?? []), [id, kind]]);
-    }
-    for (const provider of new Set([...registered, ...byProvider.keys()])) {
-      // Drop the last registration first, so the chat models passed back are models.json's and the built-ins' as they are now.
-      pi.unregisterProvider(provider);
-      registered.delete(provider);
-      const saved = byProvider.get(provider);
-      if (!saved) continue;
-      const chat = ctx.modelRegistry.getModelsOfType("chat", provider);
-      if (!chat.length) { ctx.ui.notify(`pi-image: provider ${provider} is gone; its saved image models are skipped`, "warning"); continue; }
-      // A provider's `models` replaces its whole list, so its chat models are passed back with the image models.
-      pi.registerProvider(provider, {
-        models: [
-          ...(chat as never[]),
-          ...saved.map(([id, kind]) => ({ type: "image" as const, id, name: id, api: API_OF[kind], baseUrl: chat[0].baseUrl, input: ["text" as const, "image" as const], output: (kind === "chat" ? ["text", "image"] : ["image"]) as ("text" | "image")[], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
-        ],
-        images: { [IMAGES_API]: { generateImages }, [CHAT_API]: { generateImages } },
-      });
-      registered.add(provider);
-    }
+  /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
+  async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
+    const { provider, id } = splitKey(model.id);
+    const chat = registry?.getModelsOfType("chat", provider)[0];
+    const auth = chat ? await registry!.getApiKeyAndHeaders(chat) : undefined;
+    if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no chat model to take its credentials from` : (auth as { error: string }).error };
+    return generateImages({ ...model, id, baseUrl: auth.baseUrl ?? chat.baseUrl }, context, { ...options, apiKey: auth.apiKey, headers: { ...options?.headers, ...auth.headers } });
+  }
+
+  /** Lists the saved models under the pi-image provider; none saved removes it. No network: the scan is only in /image-model. */
+  function apply() {
+    const saved = Object.entries(config.models);
+    if (!saved.length) { pi.unregisterProvider(PROVIDER); return; }
+    pi.registerProvider(PROVIDER, {
+      name: "pi-image",
+      // The real credentials come from each model's source provider in generate(); this one only marks the provider configured.
+      apiKey: "pi-image",
+      models: saved.map(([key, kind]) => ({ type: "image" as const, id: key, name: key, api: API_OF[kind], baseUrl: "http://pi-image.invalid", input: ["text" as const, "image" as const], output: (kind === "chat" ? ["text", "image"] : ["image"]) as ("text" | "image")[], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
+      images: { [IMAGES_API]: { generateImages: generate }, [CHAT_API]: { generateImages: generate } },
+    });
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    registered.clear();
-    try { config = readConfig(configFile()); } catch (error) { config = { models: {} }; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); return; }
-    apply(ctx);
+    registry = ctx.modelRegistry;
+    try { config = readConfig(configFile()); loadError = undefined; } catch (error) { config = { models: {} }; loadError = (error as Error).message; ctx.ui.notify(`pi-image: ${loadError}`, "error"); }
+    apply();
   });
 
   /** The default image model, else the first saved one. */
   function imageModel(ctx: ExtensionContext) {
     const key = config.model ?? Object.keys(config.models)[0];
     if (!key) throw new Error("no image model is saved; the user picks one with /image-model");
-    const { provider, id } = splitKey(key);
-    const model = ctx.modelRegistry.getModelOfType("image", provider, id);
+    const model = ctx.modelRegistry.getModelOfType("image", PROVIDER, key);
     if (!model) throw new Error(`image model ${key} is not registered; the user can pick another with /image-model`);
     return model;
   }
@@ -124,19 +142,15 @@ export default function (pi: ExtensionAPI) {
     }),
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
       const model = imageModel(ctx);
-      const inputs: ImageContent[] = (params.images ?? []).map((path) => {
-        const file = resolve(ctx.cwd, path);
-        const mimeType = MIME[extname(file).toLowerCase()];
-        if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
-        return { type: "image", mimeType, data: readFileSync(file).toString("base64") };
-      });
+      const inputs = (params.images ?? []).map((path) => readImage(ctx.cwd, path));
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
       if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${result.errorMessage ?? result.stopReason}`);
-      const stamp = Date.now();
       const images = result.output.filter((block) => block.type === "image");
+      // A private directory per call: names never clash between parallel calls, and no one else can read or swap them.
+      const dir = images.length ? mkdtempSync(join(tmpdir(), "pi-image-")) : "";
       const paths = images.map((image, index) => {
-        const path = join(tmpdir(), `pi-image-${stamp}-${index + 1}.${EXT[image.mimeType] ?? "png"}`);
-        writeFileSync(path, Buffer.from(image.data, "base64"));
+        const path = join(dir, `${index + 1}.${EXT[image.mimeType] ?? "png"}`);
+        writeFileSync(path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
         return path;
       });
       const text = result.output.flatMap((block) => (block.type === "text" ? [block.text] : []));
@@ -151,6 +165,7 @@ export default function (pi: ExtensionAPI) {
     description: "Scan providers for image models and pick the ones generate_image uses",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") { ctx.ui.notify("/image-model needs interactive Pi", "warning"); return; }
+      if (loadError) { ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error"); return; }
       ctx.ui.notify("Scanning providers for image models...", "info");
       const { found, failed } = await scan(ctx);
       const items = candidates(found, config);
@@ -160,7 +175,8 @@ export default function (pi: ExtensionAPI) {
         const view: ImageModelView = new ImageModelView(hint, items, config, tui.terminal?.rows ?? 24, (text) => theme.fg("border", text), (key, kind, choice) => {
           const before = config;
           config = choose(config, key, kind, choice);
-          try { writeConfig(configFile(), config); apply(ctx); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }
+          try { writeConfig(configFile(), config); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }
+          apply();
           view.show(config, Object.keys(items));
           tui.requestRender();
         }, () => done());
