@@ -4,7 +4,7 @@ import { extname, join, resolve } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CHAT_API, CONFIG_FILE, IMAGES_API, generateImages, pickImageModels, readConfig, writeModel, type Config } from "./images.ts";
+import { CHAT_API, CONFIG_FILE, IMAGES_API, generateImages, pickImageModels, readConfig, scanTargets, writeModel, type Config } from "./images.ts";
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
@@ -27,16 +27,21 @@ async function listModelIds(ctx: ExtensionContext, provider: string, signal: Abo
 
 export default function (pi: ExtensionAPI) {
   let config: Config = { providers: {} };
+  // The scan runs in the background so a provider that does not answer cannot hold up startup; the tool and command wait for it.
+  let scanned: Promise<void> = Promise.resolve();
 
-  /** Adds each configured provider's image models next to its chat models; one failing provider leaves the others. */
+  /** Adds each searched provider's image models next to its chat models; one failing provider leaves the others. */
   async function discover(ctx: ExtensionContext) {
-    for (const [provider, search] of Object.entries(config.providers)) {
+    const available = await ctx.modelRegistry.getAvailableOfType("chat");
+    // Our own registrations from an earlier session do not count as the provider's own image models.
+    const withImages = new Set(ctx.modelRegistry.getModelsOfType("image").filter((model) => model.api !== IMAGES_API && model.api !== CHAT_API).map((model) => model.provider));
+    await Promise.all([...scanTargets(available, withImages, config)].map(async ([provider, { search, listed }]) => {
       // Drop the last registration first, so the chat models passed back are models.json's and the built-ins' as they are now.
       pi.unregisterProvider(provider);
       try {
-        const { baseUrl, ids } = await listModelIds(ctx, provider, AbortSignal.timeout(15_000));
+        const { baseUrl, ids } = await listModelIds(ctx, provider, AbortSignal.timeout(10_000));
         const images = pickImageModels(ids, search);
-        if (!images.length) { ctx.ui.notify(`pi-image: no model of ${provider} matches /${search.match}/i`, "warning"); continue; }
+        if (!images.length) { if (listed) ctx.ui.notify(`pi-image: no model of ${provider} matches /${search.match}/i`, "warning"); return; }
         // A provider's `models` replaces its whole list, so the chat models it has are passed back with the image models.
         const chat = ctx.modelRegistry.getModelsOfType("chat", provider);
         pi.registerProvider(provider, {
@@ -47,18 +52,19 @@ export default function (pi: ExtensionAPI) {
           images: { [IMAGES_API]: { generateImages }, [CHAT_API]: { generateImages } },
         });
       } catch (error) {
-        ctx.ui.notify(`pi-image: ${provider}: ${(error as Error).message}`, "warning");
+        if (listed) ctx.ui.notify(`pi-image: ${provider}: ${(error as Error).message}`, "warning");
       }
-    }
+    }));
   }
 
   pi.on("session_start", async (_event, ctx) => {
     try { config = readConfig(configFile()); } catch (error) { config = { providers: {} }; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); return; }
-    await discover(ctx);
+    scanned = discover(ctx).catch((error) => ctx.ui.notify(`pi-image: ${(error as Error).message}`, "warning"));
   });
 
   /** The configured image model, else the first available one. */
   async function imageModel(ctx: ExtensionContext, signal?: AbortSignal) {
+    await scanned;
     if (config.model) {
       const [provider, ...rest] = config.model.split("/");
       const model = ctx.modelRegistry.getModelOfType("image", provider, rest.join("/"));
@@ -66,7 +72,7 @@ export default function (pi: ExtensionAPI) {
       return model;
     }
     const model = (await ctx.modelRegistry.getAvailableOfType("image", undefined, { signal }))[0];
-    if (!model) throw new Error(`no image model is available; list a provider in ${configFile()}`);
+    if (!model) throw new Error(`no image model was found; list a provider and its pattern in ${configFile()}`);
     return model;
   }
 
@@ -114,8 +120,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("image-model", {
     description: "Pick the image model generate_image uses",
     handler: async (_args, ctx) => {
+      await scanned;
       const models = await ctx.modelRegistry.getAvailableOfType("image");
-      if (!models.length) { ctx.ui.notify(`No image model is available; list a provider in ${configFile()}`, "warning"); return; }
+      if (!models.length) { ctx.ui.notify(`No image model was found; list a provider and its pattern in ${configFile()}`, "warning"); return; }
       const names = models.map((model) => `${model.provider}/${model.id}`);
       const picked = await ctx.ui.select(`Image model (now ${config.model ?? "unset"})`, names);
       if (!picked) return;

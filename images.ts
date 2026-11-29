@@ -9,6 +9,21 @@ export const CONFIG_FILE = "pi-image.json";
 /** How to find one provider's image models in its `/models` list. Both are case-insensitive regexes over model ids. */
 export type ProviderSearch = { match: string; chat?: string };
 export type Config = { model?: string; providers: Record<string, ProviderSearch> };
+/** Used for every scanned provider the config does not list: common image model names; Gemini image models answer on chat. */
+export const DEFAULT_SEARCH: ProviderSearch = { match: "image|imagen|dall-e|flux", chat: "gemini" };
+const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
+
+/**
+ * The providers to search and how: every listed one, plus each one with credentials and an OpenAI-style chat API,
+ * unless it already has image models of its own. Listed ones report their errors; scanned ones fail quietly.
+ */
+export function scanTargets(available: readonly { provider: string; api: string }[], withImages: ReadonlySet<string>, config: Config) {
+  const targets = new Map(Object.entries(config.providers).map(([provider, search]) => [provider, { search, listed: true }]));
+  for (const { provider, api } of available) {
+    if (!targets.has(provider) && SCANNED_APIS.has(api) && !withImages.has(provider)) targets.set(provider, { search: DEFAULT_SEARCH, listed: false });
+  }
+  return targets;
+}
 
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {

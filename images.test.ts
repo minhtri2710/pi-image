@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ImageModel } from "@earendil-works/pi-ai";
-import { CHAT_API, IMAGES_API, buildRequest, generateImages, imagesSize, parseResponse, pickImageModels, readConfig, writeModel } from "./images.ts";
+import { CHAT_API, DEFAULT_SEARCH, IMAGES_API, buildRequest, scanTargets, generateImages, imagesSize, parseResponse, pickImageModels, readConfig, writeModel } from "./images.ts";
 
 const model = (api: string): ImageModel<string> => ({ type: "image", id: "m", name: "m", api, provider: "p", baseUrl: "http://x/v1/", input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const red = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
@@ -16,6 +16,23 @@ test("each provider's search picks its image models and which API makes them", (
     { id: "gemini-3.1-flash-image", api: CHAT_API },
     { id: "gpt-image-2", api: IMAGES_API },
   ]);
+});
+
+test("the scan takes OpenAI-style providers without image models of their own, and a listed provider's pattern wins", () => {
+  const available = [
+    { provider: "proxy", api: "openai-completions" },
+    { provider: "proxy", api: "openai-completions" },
+    { provider: "anthropic", api: "anthropic-messages" },
+    { provider: "openrouter", api: "openai-completions" },
+    { provider: "local", api: "openai-responses" },
+  ];
+  const targets = scanTargets(available, new Set(["openrouter"]), { providers: { local: { match: "^sd-" } } });
+  assert.deepEqual([...targets], [
+    ["local", { search: { match: "^sd-" }, listed: true }],
+    ["proxy", { search: DEFAULT_SEARCH, listed: false }],
+  ]);
+  const ids = ["gpt-5", "gpt-image-2", "gemini-3.1-flash-image", "gemini-3-pro", "dall-e-3", "text-embedding-3"];
+  assert.deepEqual(pickImageModels(ids, DEFAULT_SEARCH).map(({ id, api }) => `${id}:${api}`), [`dall-e-3:${IMAGES_API}`, `gemini-3.1-flash-image:${CHAT_API}`, `gpt-image-2:${IMAGES_API}`]);
 });
 
 test("config: missing file is empty, bad values fail, writeModel keeps the providers", (t) => {
