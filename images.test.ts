@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,8 +18,9 @@ test("each provider's search picks its image models and which API makes them", (
   ]);
 });
 
-test("config: missing file is empty, bad values fail, writeModel keeps the providers", () => {
+test("config: missing file is empty, bad values fail, writeModel keeps the providers", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-image-"));
+  t.after(() => rmSync(dir, { recursive: true }));
   const file = join(dir, "pi-image.json");
   assert.deepEqual(readConfig(file), { providers: {} });
   writeFileSync(file, JSON.stringify({ providers: { a: { match: "(" } } }));
