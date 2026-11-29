@@ -39,7 +39,7 @@ async function scan(ctx: ExtensionContext) {
   return { found, failed };
 }
 
-/** /image-model: the scan's image models, each off, on (generate_image may use it) or default. Framed like /settings. */
+/** /image-model: the scan's image models, each off, on (registered in Pi) or default (what generate_image uses). Framed like /settings. */
 class ImageModelView {
   private border: DynamicBorder;
   private list: SettingsList;
@@ -155,7 +155,7 @@ export default function (pi: ExtensionAPI) {
       const { found, failed } = await scan(ctx);
       const items = candidates(found, config);
       if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${failed.join("; ")}` : ""}`, "warning"); return; }
-      const hint = `Saved to ${configFile()}. on: generate_image may use it; default: used unless the call names another.${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
+      const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
       await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
         const view: ImageModelView = new ImageModelView(hint, items, config, tui.terminal?.rows ?? 24, (text) => theme.fg("border", text), (key, kind, choice) => {
           const before = config;
