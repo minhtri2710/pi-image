@@ -1,24 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ImageModel } from "@earendil-works/pi-ai";
-import { CHAT_API, DEFAULT_SEARCH, IMAGES_API, buildRequest, scanTargets, generateImages, imagesSize, parseResponse, pickImageModels, readConfig, writeModel } from "./images.ts";
+import { CHAT_API, IMAGES_API, buildRequest, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, writeConfig, type Config } from "./images.ts";
 
 const model = (api: string): ImageModel<string> => ({ type: "image", id: "m", name: "m", api, provider: "p", baseUrl: "http://x/v1/", input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const red = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
 
-test("each provider's search picks its image models and which API makes them", () => {
-  const ids = ["gpt-5", "gpt-image-2", "GPT-Image-1.5", "gemini-3.1-flash-image", "gemini-3-pro"];
-  assert.deepEqual(pickImageModels(ids, { match: "image", chat: "^gemini" }), [
-    { id: "GPT-Image-1.5", api: IMAGES_API },
-    { id: "gemini-3.1-flash-image", api: CHAT_API },
-    { id: "gpt-image-2", api: IMAGES_API },
-  ]);
-});
-
-test("the scan takes OpenAI-style providers without image models of their own, and a listed provider's pattern wins", () => {
+test("the scan asks OpenAI-style providers without image models of their own", () => {
   const available = [
     { provider: "proxy", api: "openai-completions" },
     { provider: "proxy", api: "openai-completions" },
@@ -26,28 +17,41 @@ test("the scan takes OpenAI-style providers without image models of their own, a
     { provider: "openrouter", api: "openai-completions" },
     { provider: "local", api: "openai-responses" },
   ];
-  const targets = scanTargets(available, new Set(["openrouter"]), { providers: { local: { match: "^sd-" } } });
-  assert.deepEqual([...targets], [
-    ["local", { search: { match: "^sd-" }, listed: true }],
-    ["proxy", { search: DEFAULT_SEARCH, listed: false }],
-  ]);
-  const ids = ["gpt-5", "gpt-image-2", "gemini-3.1-flash-image", "gemini-3-pro", "dall-e-3", "text-embedding-3"];
-  assert.deepEqual(pickImageModels(ids, DEFAULT_SEARCH).map(({ id, api }) => `${id}:${api}`), [`dall-e-3:${IMAGES_API}`, `gemini-3.1-flash-image:${CHAT_API}`, `gpt-image-2:${IMAGES_API}`]);
+  assert.deepEqual(scanTargets(available, new Set(["openrouter"])), ["local", "proxy"]);
 });
 
-test("config: missing file is empty, bad values fail, writeModel keeps the providers", (t) => {
+test("candidates: image ids from the scan with their endpoint, plus saved models the scan no longer finds", () => {
+  const found = { proxy: ["gpt-5", "gpt-image-2", "gemini-3.1-flash-image", "dall-e-3", "text-embedding-3"] };
+  assert.deepEqual(candidates(found, { models: { "old/flux-1": "images" } }), {
+    "old/flux-1": "images",
+    "proxy/dall-e-3": "images",
+    "proxy/gemini-3.1-flash-image": "chat",
+    "proxy/gpt-image-2": "images",
+  });
+});
+
+test("choices: a new default demotes the old one, turning the default off unsets it", () => {
+  let config: Config = { models: {} };
+  config = choose(config, "p/a", "images", "default");
+  config = choose(config, "p/b", "chat", "default");
+  assert.deepEqual(config, { model: "p/b", models: { "p/a": "images", "p/b": "chat" } });
+  assert.deepEqual([choiceOf(config, "p/a"), choiceOf(config, "p/b"), choiceOf(config, "p/c")], ["on", "default", "off"]);
+  config = choose(config, "p/b", "chat", "off");
+  assert.deepEqual(config, { models: { "p/a": "images" } });
+});
+
+test("config: missing file is empty, saved models read back, bad values fail", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-image-"));
   t.after(() => rmSync(dir, { recursive: true }));
   const file = join(dir, "pi-image.json");
-  assert.deepEqual(readConfig(file), { providers: {} });
-  writeFileSync(file, JSON.stringify({ providers: { a: { match: "(" } } }));
-  assert.throws(() => readConfig(file), /Invalid regular expression/);
-  writeFileSync(file, JSON.stringify({ model: "no-slash", providers: {} }));
+  assert.deepEqual(readConfig(file), { models: {} });
+  const config: Config = { model: "p/gpt-image-2", models: { "p/gpt-image-2": "images", "p/gemini-image": "chat" } };
+  writeConfig(file, config);
+  assert.deepEqual(readConfig(file), config);
+  writeFileSync(file, JSON.stringify({ models: { "no-slash": "images" } }));
   assert.throws(() => readConfig(file), /provider\/id/);
-  writeFileSync(file, JSON.stringify({ providers: { a: { match: "image", chat: "^gemini" } } }));
-  writeModel(file, "a/gpt-image-2");
-  assert.deepEqual(readConfig(file), { model: "a/gpt-image-2", providers: { a: { match: "image", chat: "^gemini" } } });
-  assert.equal(JSON.parse(readFileSync(file, "utf8")).model, "a/gpt-image-2");
+  writeFileSync(file, JSON.stringify({ model: "p/x", models: {} }));
+  assert.throws(() => readConfig(file), /one of its models/);
 });
 
 test("/images sizes: WxH wins, ratios pick the nearest shape", () => {

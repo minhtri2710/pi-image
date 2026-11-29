@@ -1,7 +1,7 @@
 {
   "name": "pi-image",
   "version": "1.0.0",
-  "description": "Pi extension: finds image models in every OpenAI-style provider, or by a pattern per provider, and adds a generate_image tool with its own image model.",
+  "description": "Pi extension: scans providers for image models, saves the ones you pick in /image-model, and adds a generate_image tool that uses them.",
   "type": "module",
   "keywords": [
     "pi-package"

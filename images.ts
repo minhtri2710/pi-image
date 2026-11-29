@@ -6,59 +6,65 @@ export const IMAGES_API = "pi-image-openai";
 export const CHAT_API = "pi-image-chat";
 export const CONFIG_FILE = "pi-image.json";
 
-/** How to find one provider's image models in its `/models` list. Both are case-insensitive regexes over model ids. */
-export type ProviderSearch = { match: string; chat?: string };
-export type Config = { model?: string; providers: Record<string, ProviderSearch> };
-/** Used for every scanned provider the config does not list: common image model names; Gemini image models answer on chat. */
-export const DEFAULT_SEARCH: ProviderSearch = { match: "image|imagen|dall-e|flux", chat: "gemini" };
+/** Which endpoint makes a saved model's images: `/images/*` or `/chat/completions`. */
+export type Kind = "images" | "chat";
+export const API_OF: Record<Kind, string> = { images: IMAGES_API, chat: CHAT_API };
+/** Models picked in /image-model, keyed `provider/id`, and the one generate_image uses. */
+export type Config = { model?: string; models: Record<string, Kind> };
+/** A scan offers ids with common image model names; Gemini image models answer on chat. */
+const IMAGE_ID = /image|imagen|dall-e|flux/i;
+const kindOf = (id: string): Kind => (/gemini/i.test(id) ? "chat" : "images");
 const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
+const KEY = /^[^/\s]+\/\S+$/;
 
-/**
- * The providers to search and how: every listed one, plus each one with credentials and an OpenAI-style chat API,
- * unless it already has image models of its own. Listed ones report their errors; scanned ones fail quietly.
- */
-export function scanTargets(available: readonly { provider: string; api: string }[], withImages: ReadonlySet<string>, config: Config) {
-  const targets = new Map(Object.entries(config.providers).map(([provider, search]) => [provider, { search, listed: true }]));
-  for (const { provider, api } of available) {
-    if (!targets.has(provider) && SCANNED_APIS.has(api) && !withImages.has(provider)) targets.set(provider, { search: DEFAULT_SEARCH, listed: false });
-  }
-  return targets;
-}
+export const splitKey = (key: string) => {
+  const slash = key.indexOf("/");
+  return { provider: key.slice(0, slash), id: key.slice(slash + 1) };
+};
 
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {
   let text: string;
   try { text = readFileSync(file, "utf8"); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { providers: {} };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { models: {} };
     throw error;
   }
-  const raw = JSON.parse(text) as { model?: unknown; providers?: unknown };
-  if (raw.model !== undefined && (typeof raw.model !== "string" || !/^[^/\s]+\/\S+$/.test(raw.model))) throw new Error(`model in ${file} must be "provider/id"`);
-  const providers: Record<string, ProviderSearch> = {};
-  for (const [id, search] of Object.entries((raw.providers ?? {}) as Record<string, { match?: unknown; chat?: unknown }>)) {
-    for (const key of ["match", "chat"] as const) {
-      const value = search?.[key];
-      if (value === undefined && key === "chat") continue;
-      if (typeof value !== "string") throw new Error(`providers.${id}.${key} in ${file} must be a regex string`);
-      new RegExp(value, "i");
-    }
-    providers[id] = { match: search.match as string, ...(typeof search.chat === "string" ? { chat: search.chat } : {}) };
+  const raw = JSON.parse(text) as { model?: unknown; models?: unknown };
+  const models: Record<string, Kind> = {};
+  for (const [key, kind] of Object.entries((raw.models ?? {}) as Record<string, unknown>)) {
+    if (!KEY.test(key) || (kind !== "images" && kind !== "chat")) throw new Error(`models in ${file} must map "provider/id" to "images" or "chat"`);
+    models[key] = kind;
   }
-  return { ...(typeof raw.model === "string" ? { model: raw.model } : {}), providers };
+  if (raw.model !== undefined && (typeof raw.model !== "string" || !(raw.model in models))) throw new Error(`model in ${file} must be one of its models`);
+  return { ...(typeof raw.model === "string" ? { model: raw.model } : {}), models };
 }
 
-/** Rewrites `model` only, keeping the rest of the file as the user wrote it. */
-export function writeModel(file: string, model: string) {
-  let raw: Record<string, unknown> = {};
-  try { raw = JSON.parse(readFileSync(file, "utf8")); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  writeFileSync(file, `${JSON.stringify({ ...raw, model }, null, 2)}\n`);
+export function writeConfig(file: string, config: Config) {
+  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
 }
 
-/** The ids that match the provider's search, each with the API that generates it. */
-export function pickImageModels(ids: readonly string[], search: ProviderSearch) {
-  const match = new RegExp(search.match, "i");
-  const chat = search.chat ? new RegExp(search.chat, "i") : undefined;
-  return ids.filter((id) => match.test(id)).sort().map((id) => ({ id, api: chat?.test(id) ? CHAT_API : IMAGES_API }));
+/** Providers a scan asks: with credentials and an OpenAI-style chat API, and no image models of their own. */
+export function scanTargets(available: readonly { provider: string; api: string }[], withImages: ReadonlySet<string>) {
+  return [...new Set(available.filter(({ provider, api }) => SCANNED_APIS.has(api) && !withImages.has(provider)).map(({ provider }) => provider))].sort();
+}
+
+/** The scan's image ids, plus the saved models, so a model the provider no longer lists can still be turned off. */
+export function candidates(found: Record<string, readonly string[]>, config: Config): Record<string, Kind> {
+  const all: Record<string, Kind> = {};
+  for (const [provider, ids] of Object.entries(found)) for (const id of ids) if (IMAGE_ID.test(id)) all[`${provider}/${id}`] = kindOf(id);
+  return Object.fromEntries(Object.entries({ ...all, ...config.models }).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+export type Choice = "off" | "on" | "default";
+export const choiceOf = (config: Config, key: string): Choice => (config.model === key ? "default" : key in config.models ? "on" : "off");
+
+/** The config after one model is set to off, on or default. A new default demotes the old one to on; turning the default off unsets it. */
+export function choose(config: Config, key: string, kind: Kind, choice: Choice): Config {
+  const models = { ...config.models };
+  if (choice === "off") delete models[key];
+  else models[key] = kind;
+  const model = choice === "default" ? key : config.model === key ? undefined : config.model;
+  return { ...(model ? { model } : {}), models };
 }
 
 /** `/images` sizes: gpt-image takes three shapes, so an aspect ratio picks the nearest. An explicit `WxH` size wins. */
