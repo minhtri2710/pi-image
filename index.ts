@@ -166,8 +166,9 @@ export default function (pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") { ctx.ui.notify("/image-model needs interactive Pi", "warning"); return; }
       if (loadError) { ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error"); return; }
-      ctx.ui.notify("Scanning providers for image models...", "info");
-      const { found, failed } = await scan(ctx);
+      // A status, not a notice: it is cleared once the scan ends, so no stale line stays in the chat.
+      ctx.ui.setStatus("pi-image", "scanning image models...");
+      const { found, failed } = await scan(ctx).finally(() => ctx.ui.setStatus("pi-image", undefined));
       const items = candidates(found, config);
       if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${failed.join("; ")}` : ""}`, "warning"); return; }
       const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
