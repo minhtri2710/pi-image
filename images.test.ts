@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -52,6 +52,10 @@ test("config: missing file is empty, saved models read back, bad values fail", (
   assert.throws(() => readConfig(file), /provider\/id/);
   writeFileSync(file, JSON.stringify({ model: "p/x", models: {} }));
   assert.throws(() => readConfig(file), /one of its models/);
+  writeFileSync(file, "null");
+  assert.throws(() => readConfig(file), /JSON object/);
+  writeFileSync(file, "[]");
+  assert.throws(() => readConfig(file), /JSON object/);
 });
 
 test("/images sizes: WxH wins, ratios pick the nearest shape", () => {
@@ -107,4 +111,39 @@ test("input images: only regular files whose bytes match their extension", async
   assert.throws(() => readImage(dir, "."), /not a png/);
   mkdirSync(join(dir, "d.png"));
   assert.throws(() => readImage(dir, "d.png"), /not a regular file/);
+});
+
+test("pruneOldImageDirs removes only old pi-image directories containing generated images, never symlinks or foreign files", async (t) => {
+  const { pruneOldImageDirs } = await import("./index.ts");
+  const root = mkdtempSync(join(tmpdir(), "pi-image-prune-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const stale = join(root, "pi-image-stale123");
+  const recent = join(root, "pi-image-recent123");
+  const foreign = join(root, "pi-image-foreign123");
+  const outside = join(root, "outside");
+  const link = join(root, "pi-image-symlink123");
+  for (const d of [stale, recent, foreign, outside]) mkdirSync(d);
+  writeFileSync(join(stale, "1.png"), "x");
+  writeFileSync(join(recent, "1.png"), "x");
+  writeFileSync(join(foreign, "notes.txt"), "keep");
+  writeFileSync(join(outside, "1.png"), "keep");
+  symlinkSync(outside, link);
+  utimesSync(stale, old, old);
+  utimesSync(foreign, old, old);
+  utimesSync(outside, old, old);
+  pruneOldImageDirs(root);
+  assert.equal(existsSync(stale), false);
+  assert.equal(existsSync(recent), true);
+  assert.equal(existsSync(foreign), true);
+  assert.equal(existsSync(link), true);
+  assert.equal(existsSync(join(outside, "1.png")), true);
+});
+
+test("generateImages rejects oversized HTTP responses without buffering them", async () => {
+  const huge = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, {
+    fetch: (async () => new Response("{}", { headers: { "content-length": String(60 * 1024 * 1024) } })) as typeof fetch,
+  });
+  assert.equal(huge.stopReason, "error");
+  assert.match(huge.errorMessage ?? "", /larger than 50 MiB/);
 });

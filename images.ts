@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent } from "@earendil-works/pi-ai";
 
 /** Image models call `/images/generations` (or `/images/edits` with input images); chat models call `/chat/completions`. */
@@ -30,21 +31,30 @@ export function readConfig(file: string): Config {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { models: {} };
     throw error;
   }
-  const raw = JSON.parse(text) as { model?: unknown; models?: unknown };
+  const parsed: unknown = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} must be a JSON object`);
+  const raw = parsed as { model?: unknown; models?: unknown };
+  if (raw.models !== undefined && (!raw.models || typeof raw.models !== "object" || Array.isArray(raw.models))) throw new Error(`models in ${file} must be an object`);
   const models: Record<string, Kind> = {};
   for (const [key, kind] of Object.entries((raw.models ?? {}) as Record<string, unknown>)) {
     if (!KEY.test(key) || (kind !== "images" && kind !== "chat")) throw new Error(`models in ${file} must map "provider/id" to "images" or "chat"`);
     models[key] = kind;
   }
-  if (raw.model !== undefined && (typeof raw.model !== "string" || !(raw.model in models))) throw new Error(`model in ${file} must be one of its models`);
+  if (raw.model !== undefined && (typeof raw.model !== "string" || !Object.hasOwn(models, raw.model))) throw new Error(`model in ${file} must be one of its models`);
   return { ...(typeof raw.model === "string" ? { model: raw.model } : {}), models };
 }
 
 /** Written beside the file and renamed over it, so a crash or a second Pi never leaves half a file. */
 export function writeConfig(file: string, config: Config) {
+  mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx" });
-  renameSync(temporary, file);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 /** Providers a scan asks: with credentials and an OpenAI-style chat API, and no image models of their own. */
@@ -121,6 +131,36 @@ export function parseResponse(model: ImageModel<string>, body: any): ImagesOutpu
     .map((item) => ({ type: "image", data: item.b64_json!, mimeType: item.mime_type ?? "image/png" }));
 }
 
+const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
+
+/** Reads a response body up to `maxBytes`, aborting before allocating unbounded memory on oversized replies. */
+async function readBoundedText(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
+  const length = Number(response.headers.get("content-length"));
+  if (Number.isFinite(length) && length > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`response larger than ${Math.floor(maxBytes / (1024 * 1024))} MiB`);
+  }
+  if (!response.body) return response.text();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`response larger than ${Math.floor(maxBytes / (1024 * 1024))} MiB`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 /** One `generateImages` for both APIs. Never rejects: failures come back as `stopReason: "error"`. */
 export async function generateImages(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions): Promise<AssistantImages> {
   const result: AssistantImages = { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "stop", timestamp: Date.now() };
@@ -130,7 +170,7 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
     for (const [name, value] of Object.entries(options?.headers ?? {})) value === null ? headers.delete(name) : headers.set(name, value);
     const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(request.body), signal: options?.signal });
     await options?.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
-    const text = await response.text();
+    const text = await readBoundedText(response);
     let body: any;
     try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`); }
     if (!response.ok) throw new Error(body?.error?.message ?? `HTTP ${response.status}`);

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@earendil-works/pi-ai";
@@ -12,15 +12,61 @@ const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "
 const configFile = () => join(getAgentDir(), CONFIG_FILE);
 
 const MAX_INPUT = 20 * 1024 * 1024;
+const MAX_INPUT_IMAGES = 16;
+const IMAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const TEMP_DIR_NAME = /^pi-image-[A-Za-z0-9_-]{6,}$/;
+const OUTPUT_FILE_NAME = /^\d+\.(?:png|jpg|webp|gif)$/;
+
+/**
+ * Removes `pi-image-*` temp directories older than `retentionMs` inside `root`, only when the directory is a real
+ * direct child of `root` and contains only regular generated image files (`1.png`, ...); never follows symlinks.
+ */
+export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION_MS) {
+  const realRoot = realpathSync(root);
+  const cutoff = Date.now() - retentionMs;
+  for (const name of readdirSync(realRoot)) {
+    if (!TEMP_DIR_NAME.test(name)) continue;
+    const dir = join(realRoot, name);
+    let info;
+    try { info = lstatSync(dir); } catch { continue; }
+    if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff) continue;
+    let entries: string[];
+    try { entries = readdirSync(dir); } catch { continue; }
+    const files: string[] = [];
+    let safe = true;
+    for (const entry of entries) {
+      if (!OUTPUT_FILE_NAME.test(entry)) { safe = false; break; }
+      const file = join(dir, entry);
+      let fileInfo;
+      try { fileInfo = lstatSync(file); } catch { safe = false; break; }
+      if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) { safe = false; break; }
+      files.push(file);
+    }
+    if (!safe) continue;
+    try {
+      for (const file of files) unlinkSync(file);
+      rmdirSync(dir);
+    } catch {
+      // Best effort: never block image generation on temp cleanup.
+    }
+  }
+}
 /** An input image: a regular file (not a pipe that would block), at most 20 MiB, whose bytes start like the image its name says. */
 export function readImage(cwd: string, path: string): ImageContent {
   const file = resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
   const mimeType = MIME[extname(file).toLowerCase()];
   if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
-  const info = statSync(file);
-  if (!info.isFile()) throw new Error(`${path}: not a regular file`);
-  if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
-  const data = readFileSync(file);
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  let data: Buffer;
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`${path}: not a regular file`);
+    if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
+    data = readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (data.length > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
   if (sniff(data) !== mimeType) throw new Error(`${path}: its contents are not ${mimeType}`);
   return { type: "image", mimeType, data: data.toString("base64") };
 }
@@ -136,16 +182,20 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters: Type.Object({
       prompt: Type.String({ description: "What to generate, or how to change the input images" }),
-      images: Type.Optional(Type.Array(Type.String(), { description: "Paths of input images to edit or use as references (png, jpg, webp, gif)" })),
+      images: Type.Optional(Type.Array(Type.String(), { maxItems: MAX_INPUT_IMAGES, description: "Paths of input images to edit or use as references (png, jpg, webp, gif)" })),
       aspectRatio: Type.Optional(Type.String({ description: "For example 1:1, 16:9, 9:16, 4:3" })),
       size: Type.Optional(Type.String({ description: "1K, 2K, 4K, or WxH such as 1536x1024; supported values depend on the model" })),
     }),
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
       const model = imageModel(ctx);
-      const inputs = (params.images ?? []).map((path) => readImage(ctx.cwd, path));
+      const inputPaths = params.images ?? [];
+      if (inputPaths.length > MAX_INPUT_IMAGES) throw new Error(`at most ${MAX_INPUT_IMAGES} input images are allowed`);
+      const inputs = inputPaths.map((path) => readImage(ctx.cwd, path));
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
       if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${result.errorMessage ?? result.stopReason}`);
       const images = result.output.filter((block) => block.type === "image");
+      // Best effort: remove week-old pi-image-* temp directories left by earlier runs.
+      try { pruneOldImageDirs(); } catch {}
       // A private directory per call: names never clash between parallel calls, and no one else can read or swap them.
       const dir = images.length ? mkdtempSync(join(tmpdir(), "pi-image-")) : "";
       const paths = images.map((image, index) => {
@@ -169,6 +219,7 @@ export default function (pi: ExtensionAPI) {
       // A status, not a notice: it is cleared once the scan ends, so no stale line stays in the chat.
       ctx.ui.setStatus("pi-image", "scanning image models...");
       const { found, failed } = await scan(ctx).finally(() => ctx.ui.setStatus("pi-image", undefined));
+      if (loadError) { ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error"); return; }
       const items = candidates(found, config);
       if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${failed.join("; ")}` : ""}`, "warning"); return; }
       const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
