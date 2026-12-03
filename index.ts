@@ -1,11 +1,11 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, candidates, choiceOf, choose, generateImages, readBoundedText, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
+import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
@@ -64,32 +64,50 @@ export function readImage(cwd: string, path: string): ImageContent {
     const info = fstatSync(fd);
     if (!info.isFile()) throw new Error(`${path}: not a regular file`);
     if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
-    data = readFileSync(fd);
+    // Read to the limit and no further: a file that grows, or reports size 0, cannot fill memory.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(1024 * 1024);
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (!read) break;
+      total += read;
+      if (total > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
+      chunks.push(chunk.subarray(0, read));
+    }
+    data = Buffer.concat(chunks, total);
   } finally {
     closeSync(fd);
   }
-  if (data.length > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
   if (sniff(data) !== mimeType) throw new Error(`${path}: its contents are not ${mimeType}`);
   return { type: "image", mimeType, data: data.toString("base64") };
 }
-const sniff = (data: Buffer) => data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? "image/png"
-  : data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff ? "image/jpeg"
-  : data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP" ? "image/webp"
-  : /^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1")) ? "image/gif" : undefined;
+const sniff = (data: Buffer) => {
+  if (data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  if (/^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1"))) return "image/gif";
+  return undefined;
+};
+
+/** The provider's chat model that speaks the OpenAI-style API this package calls; a multi-protocol provider may list others first. */
+const sourceChat = (registry: ExtensionContext["modelRegistry"], provider: string) => registry.getModelsOfType("chat", provider).find((model) => SCANNED_APIS.has(model.api));
 
 /** The ids a provider's `/models` lists, with the provider's own credentials. */
 async function listModelIds(ctx: ExtensionContext, provider: string, signal: AbortSignal) {
-  const chat = ctx.modelRegistry.getModelsOfType("chat", provider)[0];
-  if (!chat) throw new Error(`provider ${provider} has no chat model to take its base URL and credentials from`);
+  const chat = sourceChat(ctx.modelRegistry, provider);
+  if (!chat) throw new Error(`provider ${provider} has no OpenAI-style chat model to take its base URL and credentials from`);
   const auth = await ctx.modelRegistry.getApiKeyAndHeaders(chat);
   if (!auth.ok) throw new Error(auth.error);
   const headers = new Headers(auth.apiKey ? { authorization: `Bearer ${auth.apiKey}` } : {});
   for (const [name, value] of Object.entries(auth.headers ?? {})) value === null ? headers.delete(name) : headers.set(name, value);
   const baseUrl = auth.baseUrl ?? chat.baseUrl;
   const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, { headers, signal });
-  if (!response.ok) throw new Error(`GET /models: HTTP ${response.status}`);
-  const ids = (JSON.parse(await readBoundedText(response, MAX_MODELS_BYTES)) as { data?: Array<{ id?: unknown }> }).data?.flatMap((model) => (typeof model.id === "string" ? [model.id] : [])) ?? [];
-  return ids;
+  if (!response.ok) { await response.body?.cancel().catch(() => {}); throw new Error(`GET /models: HTTP ${response.status}`); }
+  const body: unknown = JSON.parse(await readBoundedText(response, MAX_MODELS_BYTES));
+  const models = body && typeof body === "object" ? (body as { data?: unknown }).data : undefined;
+  if (!Array.isArray(models)) throw new Error("GET /models: unexpected response shape");
+  return models.flatMap((model) => (model && typeof model === "object" && typeof (model as { id?: unknown }).id === "string" ? [(model as { id: string }).id] : []));
 }
 
 /** Each provider's image ids, asked in parallel; a provider that fails is reported and left out. */
@@ -130,18 +148,17 @@ export const PROVIDER = "pi-image";
 
 export default function (pi: ExtensionAPI) {
   let config: Config = { models: {} };
-  /** Set when pi-image.json did not load: /image-model then refuses to overwrite the user's file. */
-  let loadError: string | undefined;
   /** The latest session's registry: each generation takes the source provider's credentials from it at request time. */
   let registry: ExtensionContext["modelRegistry"] | undefined;
 
   /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
   async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
     const { provider, id } = splitKey(model.id);
-    const chat = registry?.getModelsOfType("chat", provider)[0];
+    const chat = registry ? sourceChat(registry, provider) : undefined;
     const auth = chat ? await registry!.getApiKeyAndHeaders(chat) : undefined;
-    if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no chat model to take its credentials from` : (auth as { error: string }).error };
-    return generateImages({ ...model, id, baseUrl: auth.baseUrl ?? chat.baseUrl }, context, { ...options, apiKey: auth.apiKey, headers: { ...options?.headers, ...auth.headers } });
+    if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no OpenAI-style chat model to take its credentials from` : (auth as { error: string }).error };
+    // The caller's headers win over the provider's; the result keeps the `<source>/` prefix the model is registered under.
+    return { ...await generateImages({ ...model, id, baseUrl: auth.baseUrl ?? chat.baseUrl }, context, { ...options, apiKey: auth.apiKey, headers: { ...auth.headers, ...options?.headers } }), model: model.id };
   }
 
   /** Lists the saved models under the pi-image provider; none saved removes it. No network: the scan is only in /image-model. */
@@ -159,15 +176,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     registry = ctx.modelRegistry;
-    try { config = readConfig(configFile()); loadError = undefined; } catch (error) { config = { models: {} }; loadError = (error as Error).message; ctx.ui.notify(`pi-image: ${loadError}`, "error"); }
+    try { config = readConfig(configFile()); } catch (error) { config = { models: {} }; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }
     apply();
   });
 
   /** Rereads pi-image.json, so an edit made since session_start is neither lost nor kept as an old error. */
   function reload(ctx: ExtensionContext) {
-    try { config = readConfig(configFile()); loadError = undefined; return true; } catch (error) {
-      loadError = (error as Error).message;
-      ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error");
+    try { config = readConfig(configFile()); return true; } catch (error) {
+      ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${(error as Error).message}`, "error");
       return false;
     }
   }
@@ -237,7 +253,7 @@ export default function (pi: ExtensionAPI) {
       const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
       await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
         const view: ImageModelView = new ImageModelView(hint, items, config, tui.terminal?.rows ?? 24, (text) => theme.fg("border", text), (key, kind, choice) => {
-          if (!reload(ctx)) return;
+          if (!reload(ctx)) { view.show(config, Object.keys(items)); tui.requestRender(); return; }
           const before = config;
           config = choose(config, key, kind, choice);
           try { writeConfig(configFile(), config); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }

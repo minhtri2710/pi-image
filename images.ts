@@ -16,7 +16,7 @@ export type Config = { model?: string; models: Record<string, Kind> };
 /** A scan offers ids with common image model names; Gemini image models answer on chat. */
 const IMAGE_ID = /image|imagen|dall-e|flux/i;
 const kindOf = (id: string): Kind => (/gemini/i.test(id) ? "chat" : "images");
-const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
+export const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
 const KEY = /^[^/\s]+\/\S+$/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
@@ -75,7 +75,10 @@ export function candidates(found: Record<string, readonly string[]>, config: Con
 }
 
 export type Choice = "off" | "on" | "default";
-export const choiceOf = (config: Config, key: string): Choice => (config.model === key ? "default" : key in config.models ? "on" : "off");
+export const choiceOf = (config: Config, key: string): Choice => {
+  if (config.model === key) return "default";
+  return Object.hasOwn(config.models, key) ? "on" : "off";
+};
 
 /** The config after one model is set to off, on or default. A new default demotes the old one to on; turning the default off unsets it. */
 export function choose(config: Config, key: string, kind: Kind, choice: Choice): Config {
@@ -95,9 +98,12 @@ export function imagesSize(options?: ImagesOptions) {
 }
 
 const dataUrl = (block: { data: string; mimeType: string }) => `data:${block.mimeType};base64,${block.data}`;
+/** `image/*` in lower case, which is what the file extension lookup expects; anything else is not an image. */
+const imageMime = (value: unknown) => { const mime = typeof value === "string" ? value.toLowerCase() : ""; return /^image\/[a-z0-9.+-]+$/.test(mime) ? mime : undefined; };
 const fromDataUrl = (url: string): ImagesOutputContent | undefined => {
   const match = /^data:([^;,]+);base64,(.+)$/s.exec(url);
-  return match ? { type: "image", mimeType: match[1], data: match[2] } : undefined;
+  const mimeType = match ? imageMime(match[1]) : undefined;
+  return match && mimeType ? { type: "image", mimeType, data: match[2] } : undefined;
 };
 
 /** The request for one generation: endpoint path and JSON body. */
@@ -124,16 +130,20 @@ export function buildRequest(model: ImageModel<string>, context: ImagesContext, 
 }
 
 /** The response's images and text, in the shape `generateImages` returns. */
-export function parseResponse(model: ImageModel<string>, body: any): ImagesOutputContent[] {
+export function parseResponse(model: ImageModel<string>, body: unknown): ImagesOutputContent[] {
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  // The objects among a list's items: a provider's null or scalar entry is skipped, not thrown on.
+  const records = (value: unknown) => Array.isArray(value) ? value.flatMap((item) => { const found = record(item); return found ? [found] : []; }) : [];
+  const root = record(body);
   if (model.api === CHAT_API) {
-    const message = body?.choices?.[0]?.message ?? {};
-    const text = typeof message.content === "string" && message.content.trim() ? [{ type: "text" as const, text: message.content.trim() }] : [];
-    const images = ((message.images ?? []) as Array<{ image_url?: { url?: string } }>).map((image) => fromDataUrl(image.image_url?.url ?? "")).filter((block) => block !== undefined);
+    const message = records(root?.choices)[0]?.message;
+    const parts = record(message) ?? {};
+    const content = typeof parts.content === "string" ? parts.content.trim() : "";
+    const text = content ? [{ type: "text" as const, text: content }] : [];
+    const images = records(parts.images).flatMap((image) => { const url = record(image.image_url)?.url; const block = typeof url === "string" ? fromDataUrl(url) : undefined; return block ? [block] : []; });
     return [...text, ...images];
   }
-  return ((body?.data ?? []) as Array<{ b64_json?: string; mime_type?: string }>)
-    .filter((item) => typeof item.b64_json === "string")
-    .map((item) => ({ type: "image", data: item.b64_json!, mimeType: item.mime_type ?? "image/png" }));
+  return records(root?.data).flatMap((item) => typeof item.b64_json === "string" && item.b64_json ? [{ type: "image" as const, data: item.b64_json, mimeType: imageMime(item.mime_type) ?? "image/png" }] : []);
 }
 
 const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
@@ -173,7 +183,9 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
     const request = buildRequest(model, context, options);
     const headers = new Headers({ "content-type": "application/json", ...(options?.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}) });
     for (const [name, value] of Object.entries(options?.headers ?? {})) value === null ? headers.delete(name) : headers.set(name, value);
-    const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(request.body), signal: options?.signal });
+    // The timeout covers the connection and the body read: both go through this signal.
+    const signal = options?.timeoutMs ? AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.timeoutMs)]) : options?.signal;
+    const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(request.body), signal });
     await options?.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
     const text = await readBoundedText(response);
     let body: any;

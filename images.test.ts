@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ImageModel } from "@earendil-works/pi-ai";
-import { CHAT_API, IMAGES_API, buildRequest, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, writeConfig, type Config } from "./images.ts";
+import { CHAT_API, IMAGES_API, buildRequest, readBoundedText, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, writeConfig, type Config } from "./images.ts";
 
 const model = (api: string): ImageModel<string> => ({ type: "image", id: "m", name: "m", api, provider: "p", baseUrl: "http://x/v1/", input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const red = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
@@ -195,4 +195,96 @@ test("/image-model rereads pi-image.json, and a provider's oversized model list 
   globalThis.fetch = (async () => new Response("{}", { headers: { "content-length": String(100 * 1024 * 1024) } })) as typeof fetch;
   await commands["image-model"].handler("", ctx);
   assert.match(shown.render(400).join(" ").replace(/\s+/g, " "), /Not scanned: proxy: response larger than/);
+});
+
+test("responses: empty, malformed and non-image entries are skipped, not thrown on, and the type is lower case", () => {
+  assert.deepEqual(parseResponse(model(IMAGES_API), { data: [{ b64_json: "" }, null, 3, { b64_json: "QQ", mime_type: "IMAGE/WEBP" }, { b64_json: "QQ", mime_type: "text/html" }] }), [{ type: "image", data: "QQ", mimeType: "image/webp" }, { type: "image", data: "QQ", mimeType: "image/png" }]);
+  assert.deepEqual(parseResponse(model(IMAGES_API), { data: "no" }), []);
+  assert.deepEqual(parseResponse(model(CHAT_API), { choices: [null, { message: { content: " hi ", images: [null, { image_url: null }, { image_url: { url: "data:text/html;base64,QQ" } }, { image_url: { url: "data:Image/JPEG;base64,QQ" } }] } }] }), [{ type: "text", text: "hi" }, { type: "image", mimeType: "image/jpeg", data: "QQ" }]);
+  assert.deepEqual(parseResponse(model(CHAT_API), { choices: [{ message: { images: "x" } }] }), []);
+});
+
+test("generateImages stops at timeoutMs, and a body that streams past the cap is refused", async () => {
+  const hang = ((_url: string, init: RequestInit) => new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)))) as unknown as typeof fetch;
+  const slow = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, { fetch: hang, timeoutMs: 20 });
+  assert.equal(slow.stopReason, "error");
+  assert.match(slow.errorMessage ?? "", /timeout|timed out/i);
+  const stream = new ReadableStream<Uint8Array>({ pull(controller) { controller.enqueue(new Uint8Array(10)); } });
+  await assert.rejects(readBoundedText(new Response(stream), 25), /larger than/);
+});
+
+async function imageSession(t: { after(fn: () => void): void }, config: object) {
+  const { initTheme } = await import("@earendil-works/pi-coding-agent");
+  initTheme();
+  const { default: extension } = await import("./index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pi-image-agent-"));
+  const prior = process.env.PI_CODING_AGENT_DIR, realFetch = globalThis.fetch;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => { if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prior; globalThis.fetch = realFetch; rmSync(dir, { recursive: true, force: true }); });
+  const handlers: Record<string, any> = {}, commands: Record<string, any> = {}, tools: Record<string, any> = {}, providers: any[] = [];
+  extension({ on: (name: string, handler: any) => { handlers[name] = handler; }, registerTool: (tool: any) => { tools[tool.name] = tool; }, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerProvider: (_name: string, value: any) => { providers.push(value); }, unregisterProvider() {} } as any);
+  const file = join(dir, "pi-image.json");
+  writeFileSync(file, JSON.stringify(config));
+  return { handlers, commands, tools, providers, file };
+}
+
+test("generate: takes the OpenAI-style chat model's URL and key, lets the caller's headers win, and keeps the model's registered name", async (t) => {
+  const { handlers, providers } = await imageSession(t, { models: { "proxy/gpt-image-1": "images" } });
+  const other = { provider: "proxy", api: "anthropic-messages", baseUrl: "http://wrong.invalid" };
+  const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
+  const ctx: any = { ui: { notify() {} }, modelRegistry: { getModelsOfType: () => [other, chat], getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { "x-a": "provider", "x-b": "provider" } }) } };
+  await handlers.session_start({}, ctx);
+  let seen: { url: string; headers: Headers } | undefined;
+  const fetcher = (async (url: string, init: RequestInit) => { seen = { url, headers: new Headers(init.headers) }; return new Response(JSON.stringify({ data: [{ b64_json: "QQ" }] })); }) as typeof fetch;
+  const registered = { ...model(IMAGES_API), id: "proxy/gpt-image-1" };
+  const result = await providers.at(-1).images[IMAGES_API].generateImages(registered, { input: [{ type: "text", text: "x" }] }, { headers: { "x-a": "caller" }, fetch: fetcher });
+  assert.equal(result.stopReason, "stop");
+  assert.equal(result.model, "proxy/gpt-image-1");
+  assert.equal(seen!.url, "http://proxy.invalid/v1/images/generations");
+  assert.deepEqual([seen!.headers.get("x-a"), seen!.headers.get("x-b"), seen!.headers.get("authorization")], ["caller", "provider", "Bearer k"]);
+});
+
+test("generate_image saves what the model returns in a private directory with its type's extension, and reports a failed generation", async (t) => {
+  const { tools, handlers } = await imageSession(t, { models: { "proxy/m": "images" } });
+  let answer: any = { stopReason: "stop", output: [{ type: "text", text: "note" }, { type: "image", mimeType: "image/webp", data: Buffer.from("hello").toString("base64") }] };
+  const ctx: any = { cwd: tmpdir(), ui: { notify() {} }, modelRegistry: { getModelOfType: () => ({ provider: "pi-image", id: "proxy/m" }), generateImages: async () => answer } };
+  await handlers.session_start({}, ctx);
+  const done = await tools.generate_image.execute("id", { prompt: "p" }, undefined, undefined, ctx);
+  const [path] = done.details.paths as string[];
+  t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+  assert.match(path, /pi-image-[^/]+\/1\.webp$/);
+  assert.equal(readFileSync(path, "utf8"), "hello");
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  answer = { stopReason: "error", errorMessage: "boom", output: [] };
+  await assert.rejects(tools.generate_image.execute("id", { prompt: "p" }, undefined, undefined, ctx), /boom/);
+});
+
+test("/image-model: a pick that cannot be saved puts the list back, and /models answers of the wrong shape are reported", async (t) => {
+  const { handlers, commands, file } = await imageSession(t, { models: { "proxy/old-image": "images" } });
+  const chats = [{ provider: "proxy", api: "anthropic-messages", baseUrl: "http://wrong.invalid" }, { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" }];
+  const notes: string[] = [];
+  let shown: any;
+  const ctx: any = {
+    mode: "tui",
+    modelRegistry: { getAvailableOfType: async () => chats, getModelsOfType: (type: string) => (type === "chat" ? chats : []), getApiKeyAndHeaders: async () => ({ ok: true }) },
+    ui: { notify: (message: string) => notes.push(message), setStatus() {}, custom: async (factory: any) => { shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
+  };
+  await handlers.session_start({}, ctx);
+  for (const [reply, expected] of [[() => new Response("null"), "unexpected response shape"], [() => new Response("{}", { status: 500 }), "HTTP 500"]] as const) {
+    shown = undefined;
+    globalThis.fetch = (async () => reply()) as typeof fetch;
+    await commands["image-model"].handler("", ctx);
+    assert.ok(shown.render(400).join(" ").replace(/\s+/g, " ").includes(`Not scanned: proxy: GET /models: ${expected}`));
+  }
+  shown = undefined;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: [null, { id: "new-image" }, { id: 4 }] }))) as typeof fetch;
+  await commands["image-model"].handler("", ctx);
+  const plain = () => shown.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  assert.match(plain(), /proxy\/new-image\s+off/);
+  // The file breaks after the picker opened: the pick is refused with a message, and the row shows its saved value again.
+  writeFileSync(file, "{ not json");
+  const before = notes.length;
+  shown.handleInput("\r");
+  assert.ok(notes.length > before && /fix .* first/.test(notes.at(-1)!), notes.join("|"));
+  assert.match(plain(), /proxy\/new-image\s+off/);
 });

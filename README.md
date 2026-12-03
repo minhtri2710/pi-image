@@ -10,7 +10,7 @@ pi install ~/Work/pi-extension/pi-image
 
 ## Use
 
-- `/image-model`: scans authenticated OpenAI-style chat providers (`openai-completions`, `openai-responses`) that do not already declare native image models, and opens a selector where each model can be set to `off`, `on` (registered under provider `pi-image`), or `default` (used by `generate_image`; otherwise the first `on` model). Picks are written atomically to `<agentDir>/pi-image.json` (mode `0600`). If the config file failed to load at session start, `/image-model` refuses to overwrite it.
+- `/image-model`: scans authenticated OpenAI-style chat providers (`openai-completions`, `openai-responses`) that do not already declare native image models, and opens a selector where each model can be set to `off`, `on` (registered under provider `pi-image`), or `default` (used by `generate_image`; otherwise the first `on` model). Picks are written atomically to `<agentDir>/pi-image.json` (mode `0600`). `/image-model` rereads the file each time it runs and on each pick, and refuses to overwrite a file that does not load (the list then shows the saved choices again).
 - `generate_image`: generates images or edits/combines up to 16 input images (`png`, `jpg`/`jpeg`, `webp`, `gif`, max 20 MiB each). Models with `gemini` in their id use `/chat/completions` with `modalities: ["image", "text"]`; other saved models use `/images/generations` or `/images/edits`. Generated images are saved with mode `0600` inside a private `pi-image-*` temp directory under `os.tmpdir()` and returned to the model.
 
 ## Safety
