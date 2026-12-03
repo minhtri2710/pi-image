@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -123,7 +123,13 @@ test("pruneOldImageDirs removes only old pi-image directories containing generat
   const foreign = join(root, "pi-image-foreign123");
   const outside = join(root, "outside");
   const link = join(root, "pi-image-symlink123");
-  for (const d of [stale, recent, foreign, outside]) mkdirSync(d);
+  const loose = join(root, "pi-image-loose1234");
+  for (const d of [stale, recent, foreign, outside, loose]) mkdirSync(d);
+  // Only a private directory is ours to empty in the shared temp dir.
+  for (const d of [stale, recent, foreign]) chmodSync(d, 0o700);
+  chmodSync(loose, 0o755);
+  writeFileSync(join(loose, "1.png"), "x");
+  utimesSync(loose, old, old);
   writeFileSync(join(stale, "1.png"), "x");
   writeFileSync(join(recent, "1.png"), "x");
   writeFileSync(join(foreign, "notes.txt"), "keep");
@@ -135,6 +141,7 @@ test("pruneOldImageDirs removes only old pi-image directories containing generat
   pruneOldImageDirs(root);
   assert.equal(existsSync(stale), false);
   assert.equal(existsSync(recent), true);
+  assert.equal(existsSync(loose), true);
   assert.equal(existsSync(foreign), true);
   assert.equal(existsSync(link), true);
   assert.equal(existsSync(join(outside, "1.png")), true);
@@ -146,4 +153,46 @@ test("generateImages rejects oversized HTTP responses without buffering them", a
   });
   assert.equal(huge.stopReason, "error");
   assert.match(huge.errorMessage ?? "", /larger than 50 MiB/);
+});
+
+test("candidates never offers an id readConfig would refuse", () => {
+  const found = { proxy: ["ok-image", "bad image", "ctl-image\u001b[31m", "slash/image"], "bad provider": ["x-image"] };
+  assert.deepEqual(Object.keys(candidates(found, { models: {} })), ["proxy/ok-image", "proxy/slash/image"]);
+});
+
+test("/image-model rereads pi-image.json, and a provider's oversized model list is reported, not buffered", async (t) => {
+  const { initTheme } = await import("@earendil-works/pi-coding-agent");
+  initTheme();
+  const { default: extension } = await import("./index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pi-image-agent-"));
+  const prior = process.env.PI_CODING_AGENT_DIR, realFetch = globalThis.fetch;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => { if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prior; globalThis.fetch = realFetch; rmSync(dir, { recursive: true, force: true }); });
+  const handlers: Record<string, any> = {}, commands: Record<string, any> = {};
+  extension({ on: (name: string, handler: any) => { handlers[name] = handler; }, registerTool() {}, registerCommand: (name: string, command: any) => { commands[name] = command; }, registerProvider() {}, unregisterProvider() {} } as any);
+  const notes: string[] = [];
+  const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
+  let shown: any;
+  const ctx: any = {
+    mode: "tui",
+    modelRegistry: { getAvailableOfType: async () => [chat], getModelsOfType: (type: string) => (type === "chat" ? [chat] : []), getApiKeyAndHeaders: async () => ({ ok: true }) },
+    ui: { notify: (message: string) => notes.push(message), setStatus() {}, custom: async (factory: any) => { shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
+  };
+  const file = join(dir, "pi-image.json");
+  writeFileSync(file, "{ not json");
+  await handlers.session_start({}, ctx);
+  assert.equal(notes.length, 1);
+  // The file is fixed by hand after the session started: /image-model reads it again instead of keeping the old error.
+  writeFileSync(file, JSON.stringify({ models: { "proxy/old-image": "images" } }));
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: [{ id: "new-image" }] }))) as typeof fetch;
+  await commands["image-model"].handler("", ctx);
+  assert.ok(shown, "the picker opened");
+  const screen = shown.render(120).join("\n");
+  assert.match(screen, /proxy\/old-image/);
+  assert.match(screen, /proxy\/new-image/);
+  // A list over the cap is not read.
+  shown = undefined;
+  globalThis.fetch = (async () => new Response("{}", { headers: { "content-length": String(100 * 1024 * 1024) } })) as typeof fetch;
+  await commands["image-model"].handler("", ctx);
+  assert.match(shown.render(400).join(" ").replace(/\s+/g, " "), /Not scanned: proxy: response larger than/);
 });

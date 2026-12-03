@@ -5,7 +5,7 @@ import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@ea
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, candidates, choiceOf, choose, generateImages, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
+import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, candidates, choiceOf, choose, generateImages, readBoundedText, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
@@ -13,6 +13,7 @@ const configFile = () => join(getAgentDir(), CONFIG_FILE);
 
 const MAX_INPUT = 20 * 1024 * 1024;
 const MAX_INPUT_IMAGES = 16;
+const MAX_MODELS_BYTES = 8 * 1024 * 1024;
 const IMAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TEMP_DIR_NAME = /^pi-image-[A-Za-z0-9_-]{6,}$/;
 const OUTPUT_FILE_NAME = /^\d+\.(?:png|jpg|webp|gif)$/;
@@ -29,7 +30,8 @@ export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION
     const dir = join(realRoot, name);
     let info;
     try { info = lstatSync(dir); } catch { continue; }
-    if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff) continue;
+    // /tmp is shared: only a private directory of this user is ours to empty.
+    if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) continue;
     let entries: string[];
     try { entries = readdirSync(dir); } catch { continue; }
     const files: string[] = [];
@@ -86,7 +88,7 @@ async function listModelIds(ctx: ExtensionContext, provider: string, signal: Abo
   const baseUrl = auth.baseUrl ?? chat.baseUrl;
   const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, { headers, signal });
   if (!response.ok) throw new Error(`GET /models: HTTP ${response.status}`);
-  const ids = ((await response.json()) as { data?: Array<{ id?: unknown }> }).data?.flatMap((model) => (typeof model.id === "string" ? [model.id] : [])) ?? [];
+  const ids = (JSON.parse(await readBoundedText(response, MAX_MODELS_BYTES)) as { data?: Array<{ id?: unknown }> }).data?.flatMap((model) => (typeof model.id === "string" ? [model.id] : [])) ?? [];
   return ids;
 }
 
@@ -161,6 +163,15 @@ export default function (pi: ExtensionAPI) {
     apply();
   });
 
+  /** Rereads pi-image.json, so an edit made since session_start is neither lost nor kept as an old error. */
+  function reload(ctx: ExtensionContext) {
+    try { config = readConfig(configFile()); loadError = undefined; return true; } catch (error) {
+      loadError = (error as Error).message;
+      ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error");
+      return false;
+    }
+  }
+
   /** The default image model, else the first saved one. */
   function imageModel(ctx: ExtensionContext) {
     const key = config.model ?? Object.keys(config.models)[0];
@@ -215,16 +226,18 @@ export default function (pi: ExtensionAPI) {
     description: "Scan providers for image models and pick the ones generate_image uses",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") { ctx.ui.notify("/image-model needs interactive Pi", "warning"); return; }
-      if (loadError) { ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error"); return; }
+      if (!reload(ctx)) return;
       // A status, not a notice: it is cleared once the scan ends, so no stale line stays in the chat.
       ctx.ui.setStatus("pi-image", "scanning image models...");
       const { found, failed } = await scan(ctx).finally(() => ctx.ui.setStatus("pi-image", undefined));
-      if (loadError) { ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${loadError}`, "error"); return; }
+      if (!reload(ctx)) return;
+      apply();
       const items = candidates(found, config);
       if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${failed.join("; ")}` : ""}`, "warning"); return; }
       const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
       await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
         const view: ImageModelView = new ImageModelView(hint, items, config, tui.terminal?.rows ?? 24, (text) => theme.fg("border", text), (key, kind, choice) => {
+          if (!reload(ctx)) return;
           const before = config;
           config = choose(config, key, kind, choice);
           try { writeConfig(configFile(), config); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }

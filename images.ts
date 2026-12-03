@@ -18,6 +18,7 @@ const IMAGE_ID = /image|imagen|dall-e|flux/i;
 const kindOf = (id: string): Kind => (/gemini/i.test(id) ? "chat" : "images");
 const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
 const KEY = /^[^/\s]+\/\S+$/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 export const splitKey = (key: string) => {
   const slash = key.indexOf("/");
@@ -65,7 +66,11 @@ export function scanTargets(available: readonly { provider: string; api: string 
 /** The scan's image ids, plus the saved models, so a model the provider no longer lists can still be turned off. */
 export function candidates(found: Record<string, readonly string[]>, config: Config): Record<string, Kind> {
   const all: Record<string, Kind> = {};
-  for (const [provider, ids] of Object.entries(found)) for (const id of ids) if (IMAGE_ID.test(id)) all[`${provider}/${id}`] = kindOf(id);
+  for (const [provider, ids] of Object.entries(found)) for (const id of ids) {
+    const key = `${provider}/${id}`;
+    // A key readConfig would refuse is never offered: saving it would make the file unreadable.
+    if (IMAGE_ID.test(id) && KEY.test(key) && !CONTROL.test(key)) all[key] = kindOf(id);
+  }
   return Object.fromEntries(Object.entries({ ...all, ...config.models }).sort(([a], [b]) => a.localeCompare(b)));
 }
 
@@ -134,7 +139,7 @@ export function parseResponse(model: ImageModel<string>, body: any): ImagesOutpu
 const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
 
 /** Reads a response body up to `maxBytes`, aborting before allocating unbounded memory on oversized replies. */
-async function readBoundedText(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
+export async function readBoundedText(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
   const length = Number(response.headers.get("content-length"));
   if (Number.isFinite(length) && length > maxBytes) {
     await response.body?.cancel().catch(() => {});
