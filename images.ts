@@ -85,7 +85,8 @@ export function choose(config: Config, key: string, kind: Kind, choice: Choice):
   const models = { ...config.models };
   if (choice === "off") delete models[key];
   else models[key] = kind;
-  const model = choice === "default" ? key : config.model === key ? undefined : config.model;
+  let model = config.model === key ? undefined : config.model;
+  if (choice === "default") model = key;
   return { ...(model ? { model } : {}), models };
 }
 
