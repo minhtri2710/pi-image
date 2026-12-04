@@ -1,6 +1,7 @@
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
@@ -8,7 +9,8 @@ import { Type } from "typebox";
 import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
-const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+const extForMime = (mime: string) => EXT[mime.toLowerCase()] ?? (/^image\/([a-z0-9]+)/i.exec(mime)?.[1]?.replace("jpeg", "jpg") || "png");
 const configFile = () => join(getAgentDir(), CONFIG_FILE);
 
 const MAX_INPUT = 20 * 1024 * 1024;
@@ -25,13 +27,14 @@ const OUTPUT_FILE_NAME = /^\d+\.(?:png|jpg|webp|gif)$/;
 export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION_MS) {
   const realRoot = realpathSync(root);
   const cutoff = Date.now() - retentionMs;
+  const uid = process.getuid?.();
   for (const name of readdirSync(realRoot)) {
     if (!TEMP_DIR_NAME.test(name)) continue;
     const dir = join(realRoot, name);
     let info;
     try { info = lstatSync(dir); } catch { continue; }
     // /tmp is shared: only a private directory of this user is ours to empty.
-    if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) continue;
+    if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff || (uid !== undefined && info.uid !== uid) || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) continue;
     let entries: string[];
     try { entries = readdirSync(dir); } catch { continue; }
     const files: string[] = [];
@@ -55,7 +58,9 @@ export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION
 }
 /** An input image: a regular file (not a pipe that would block), at most 20 MiB, whose bytes start like the image its name says. */
 export function readImage(cwd: string, path: string): ImageContent {
-  const file = resolve(cwd, path.replace(/^~(?=\/|$)/, homedir()));
+  let cleaned = path.replace(/^@/, "").replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (/^file:\/\//i.test(cleaned)) cleaned = fileURLToPath(cleaned);
+  const file = resolve(cwd, cleaned.replace(/^~(?=\/|$)/, homedir()));
   const mimeType = MIME[extname(file).toLowerCase()];
   if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
   const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
@@ -65,15 +70,15 @@ export function readImage(cwd: string, path: string): ImageContent {
     if (!info.isFile()) throw new Error(`${path}: not a regular file`);
     if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
     // Read to the limit and no further: a file that grows, or reports size 0, cannot fill memory.
+    const scratch = Buffer.allocUnsafe(64 * 1024);
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
-      const chunk = Buffer.allocUnsafe(1024 * 1024);
-      const read = readSync(fd, chunk, 0, chunk.length, null);
+      const read = readSync(fd, scratch, 0, scratch.length, null);
       if (!read) break;
       total += read;
       if (total > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
-      chunks.push(chunk.subarray(0, read));
+      chunks.push(Buffer.from(scratch.subarray(0, read)));
     }
     data = Buffer.concat(chunks, total);
   } finally {
@@ -219,6 +224,9 @@ export default function (pi: ExtensionAPI) {
       if (inputPaths.length > MAX_INPUT_IMAGES) throw new Error(`at most ${MAX_INPUT_IMAGES} input images are allowed`);
       const inputs = inputPaths.map((path) => readImage(ctx.cwd, path));
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
+      if (result.usage) {
+        try { (pi as { appendUsage?: ExtensionAPI["appendUsage"] }).appendUsage?.({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}
+      }
       if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${result.errorMessage ?? result.stopReason}`);
       const images = result.output.filter((block) => block.type === "image");
       // Best effort: remove week-old pi-image-* temp directories left by earlier runs.
@@ -226,7 +234,7 @@ export default function (pi: ExtensionAPI) {
       // A private directory per call: names never clash between parallel calls, and no one else can read or swap them.
       const dir = images.length ? mkdtempSync(join(tmpdir(), "pi-image-")) : "";
       const paths = images.map((image, index) => {
-        const path = join(dir, `${index + 1}.${EXT[image.mimeType] ?? "png"}`);
+        const path = join(dir, `${index + 1}.${extForMime(image.mimeType)}`);
         writeFileSync(path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
         return path;
       });

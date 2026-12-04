@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ImageModel } from "@earendil-works/pi-ai";
 import { CHAT_API, IMAGES_API, buildRequest, readBoundedText, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, writeConfig, type Config } from "./images.ts";
+import { readImage } from "./index.ts";
 
 const model = (api: string): ImageModel<string> => ({ type: "image", id: "m", name: "m", api, provider: "p", baseUrl: "http://x/v1/", input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
 const red = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
@@ -287,4 +288,64 @@ test("/image-model: a pick that cannot be saved puts the list back, and /models 
   shown.handleInput("\r");
   assert.ok(notes.length > before && /fix .* first/.test(notes.at(-1)!), notes.join("|"));
   assert.match(plain(), /proxy\/new-image\s+off/);
+});
+
+const gptModel = { ...model(IMAGES_API), id: "gpt-image-1" };
+
+test("a gpt-image request omits response_format", () => {
+  const request = buildRequest(gptModel, { input: [{ type: "text", text: "cat" }] });
+  assert.equal("response_format" in request.body, false);
+});
+
+test("onPayload can change the request body, the usage is parsed, and a data URL is unwrapped", async () => {
+  let sentBody: any;
+  const res = await generateImages(
+    gptModel,
+    { input: [{ type: "text", text: "cat" }] },
+    {
+      onPayload: (payload) => ({ ...(payload as object), extra: 42 }),
+      fetch: (async (_url: string, init: RequestInit) => {
+        sentBody = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({
+          data: [{ b64_json: "data:image/webp;base64,UklGRg==" }],
+          usage: { input_tokens: 10, output_tokens: 50, total_tokens: 60 },
+        }));
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(sentBody.extra, 42);
+  assert.equal(res.usage?.input, 10);
+  assert.equal(res.usage?.output, 50);
+  assert.deepEqual(res.output, [{ type: "image", mimeType: "image/webp", data: "UklGRg==" }]);
+});
+
+test("a chat response with array content and a string image_url yields its text and image", () => {
+  const blocks = parseResponse(model(CHAT_API), {
+    choices: [{
+      message: {
+        content: [
+          { type: "text", text: "caption" },
+          { type: "image_url", image_url: "data:image/png;base64,iVBORw==" },
+        ],
+      },
+    }],
+  });
+  assert.deepEqual(blocks, [
+    { type: "text", text: "caption" },
+    { type: "image", mimeType: "image/png", data: "iVBORw==" },
+  ]);
+});
+
+test("a chat response with a choice error or a content filter throws", () => {
+  assert.throws(() => parseResponse(model(CHAT_API), { choices: [{ error: { message: "blocked by policy" }, message: {} }] }), /blocked by policy/);
+  assert.throws(() => parseResponse(model(CHAT_API), { choices: [{ finish_reason: "content_filter", message: { content: "" } }] }), /content_filter/);
+});
+
+test("readImage normalizes @, file:// and Unicode spaces", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-img-read-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  writeFileSync(join(dir, "my cat.png"), pngBytes);
+  assert.equal(readImage(dir, "@my\u00a0cat.png").mimeType, "image/png");
+  assert.equal(readImage(dir, `file://${join(dir, "my cat.png")}`).mimeType, "image/png");
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent } from "@earendil-works/pi-ai";
+import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent, Usage } from "@earendil-works/pi-ai";
 
 /** Image models call `/images/generations` (or `/images/edits` with input images); chat models call `/chat/completions`. */
 export const IMAGES_API = "pi-image-openai";
@@ -28,7 +28,7 @@ export const splitKey = (key: string) => {
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {
   let text: string;
-  try { text = readFileSync(file, "utf8"); } catch (error) {
+  try { text = readFileSync(file, "utf8").replace(/^\uFEFF/, ""); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { models: {} };
     throw error;
   }
@@ -47,11 +47,13 @@ export function readConfig(file: string): Config {
 
 /** Written beside the file and renamed over it, so a crash or a second Pi never leaves half a file. */
 export function writeConfig(file: string, config: Config) {
-  mkdirSync(dirname(file), { recursive: true });
-  const temporary = `${file}.${randomUUID()}.tmp`;
+  let target = file;
+  try { target = realpathSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  mkdirSync(dirname(target), { recursive: true });
+  const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    renameSync(temporary, file);
+    renameSync(temporary, target);
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
@@ -125,9 +127,30 @@ export function buildRequest(model: ImageModel<string>, context: ImagesContext, 
     };
   }
   const body = { model: model.id, prompt, n: 1, size: imagesSize(options) };
-  return images.length
-    ? { path: "/images/edits", body: { ...body, images: images.map((image) => ({ image_url: dataUrl(image) })) } }
-    : { path: "/images/generations", body: { ...body, response_format: "b64_json" } };
+  if (images.length) return { path: "/images/edits", body: { ...body, images: images.map((image) => ({ image_url: dataUrl(image) })) } };
+  const useResponseFormat = !/^gpt-image(?:-|$)/i.test(model.id);
+  return { path: "/images/generations", body: useResponseFormat ? { ...body, response_format: "b64_json" } : body };
+}
+
+function parseUsage(raw: unknown): Usage | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const u = raw as Record<string, unknown>;
+  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  const rec = (v: unknown) => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
+  const input = num(u.input_tokens) ?? num(u.prompt_tokens) ?? 0;
+  const output = num(u.output_tokens) ?? num(u.completion_tokens) ?? 0;
+  const cacheRead = num(rec(u.input_tokens_details)?.cached_tokens) ?? num(rec(u.prompt_tokens_details)?.cached_tokens) ?? 0;
+  const imageOutput = num(rec(u.output_tokens_details)?.image_tokens);
+  const totalTokens = num(u.total_tokens) ?? input + output;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite: 0,
+    ...(imageOutput !== undefined ? { imageOutput } : {}),
+    totalTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
 }
 
 /** The response's images and text, in the shape `generateImages` returns. */
@@ -137,14 +160,49 @@ export function parseResponse(model: ImageModel<string>, body: unknown): ImagesO
   const records = (value: unknown) => Array.isArray(value) ? value.flatMap((item) => { const found = record(item); return found ? [found] : []; }) : [];
   const root = record(body);
   if (model.api === CHAT_API) {
-    const message = records(root?.choices)[0]?.message;
-    const parts = record(message) ?? {};
-    const content = typeof parts.content === "string" ? parts.content.trim() : "";
-    const text = content ? [{ type: "text" as const, text: content }] : [];
-    const images = records(parts.images).flatMap((image) => { const url = record(image.image_url)?.url; const block = typeof url === "string" ? fromDataUrl(url) : undefined; return block ? [block] : []; });
-    return [...text, ...images];
+    const choice = records(root?.choices)[0];
+    const choiceErr = record(choice?.error);
+    if (choiceErr) throw new Error(typeof choiceErr.message === "string" ? choiceErr.message : JSON.stringify(choiceErr));
+    const parts = record(choice?.message) ?? {};
+    const out: ImagesOutputContent[] = [];
+    const imageFromUrl = (rawUrl: unknown): ImagesOutputContent | undefined => {
+      const url = typeof rawUrl === "string" ? rawUrl : record(rawUrl)?.url;
+      return typeof url === "string" ? fromDataUrl(url) : undefined;
+    };
+    if (typeof parts.content === "string") {
+      const trimmed = parts.content.trim();
+      if (trimmed) out.push({ type: "text", text: trimmed });
+    } else if (Array.isArray(parts.content)) {
+      for (const item of parts.content) {
+        const block = record(item);
+        if (!block) continue;
+        if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+          out.push({ type: "text", text: block.text.trim() });
+        } else if (block.type === "image_url") {
+          const img = imageFromUrl(block.image_url);
+          if (img) out.push(img);
+        } else if (block.type === "image" && typeof block.data === "string" && block.data) {
+          out.push({ type: "image", data: block.data, mimeType: imageMime(block.mimeType ?? block.mime_type) ?? "image/png" });
+        }
+      }
+    }
+    for (const image of records(parts.images)) {
+      const img = imageFromUrl(image.image_url);
+      if (img) out.push(img);
+    }
+    if (!out.some((b) => b.type === "image") && typeof choice?.finish_reason === "string" && choice.finish_reason !== "stop") {
+      throw new Error(`${model.id} stopped (${choice.finish_reason}) with no image.`);
+    }
+    return out;
   }
-  return records(root?.data).flatMap((item) => typeof item.b64_json === "string" && item.b64_json ? [{ type: "image" as const, data: item.b64_json, mimeType: imageMime(item.mime_type) ?? "image/png" }] : []);
+  return records(root?.data).flatMap((item) => {
+    if (typeof item.b64_json !== "string" || !item.b64_json) return [];
+    if (item.b64_json.startsWith("data:")) {
+      const parsed = fromDataUrl(item.b64_json);
+      return parsed ? [parsed] : [];
+    }
+    return [{ type: "image" as const, data: item.b64_json, mimeType: imageMime(item.mime_type) ?? "image/png" }];
+  });
 }
 
 const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
@@ -182,19 +240,22 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
   const result: AssistantImages = { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "stop", timestamp: Date.now() };
   try {
     const request = buildRequest(model, context, options);
+    const updatedPayload = await options?.onPayload?.(request.body, model);
+    const payload = updatedPayload === undefined ? request.body : updatedPayload;
     const headers = new Headers({ "content-type": "application/json", ...(options?.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}) });
     for (const [name, value] of Object.entries(options?.headers ?? {})) value === null ? headers.delete(name) : headers.set(name, value);
     // The timeout covers the connection and the body read: both go through this signal.
     const signal = options?.timeoutMs ? AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(options.timeoutMs)]) : options?.signal;
-    const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(request.body), signal });
+    const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(payload), signal });
     await options?.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
     const text = await readBoundedText(response);
     let body: any;
     try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`); }
     if (!response.ok) throw new Error(body?.error?.message ?? `HTTP ${response.status}`);
     result.output = parseResponse(model, body);
+    const usage = parseUsage(body?.usage);
     if (!result.output.some((block) => block.type === "image")) throw new Error(`${model.id} returned no image.`);
-    return { ...result, ...(body?.id ? { responseId: body.id } : {}) };
+    return { ...result, ...(usage ? { usage } : {}), ...(body?.id ? { responseId: body.id } : {}) };
   } catch (error) {
     return { ...result, stopReason: options?.signal?.aborted ? "aborted" : "error", errorMessage: error instanceof Error ? error.message : String(error) };
   }
