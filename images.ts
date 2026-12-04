@@ -92,13 +92,26 @@ export function choose(config: Config, key: string, kind: Kind, choice: Choice):
   return { ...(model ? { model } : {}), models };
 }
 
-/** `/images` sizes: gpt-image takes three shapes, so an aspect ratio picks the nearest. An explicit `WxH` size wins. */
-export function imagesSize(options?: ImagesOptions) {
+/**
+ * `/images` sizes: gpt-image takes three shapes, so an aspect ratio picks the nearest; dall-e-3 has its own two
+ * non-square ones and dall-e-2 only the square. An explicit `WxH` size wins.
+ */
+export function imagesSize(options?: ImagesOptions, modelId = "") {
   if (options?.size && /^\d+x\d+$/.test(options.size)) return options.size;
   const [w, h] = (options?.aspectRatio ?? "1:1").split(":").map(Number);
-  if (!(w > 0 && h > 0) || w === h) return "1024x1024";
+  if (/^dall-e-2$/i.test(modelId) || !(w > 0 && h > 0) || w === h) return "1024x1024";
+  if (/^dall-e-3$/i.test(modelId)) return w > h ? "1792x1024" : "1024x1792";
   return w > h ? "1536x1024" : "1024x1536";
 }
+
+/** The image type the bytes begin as, for the types a file or a reply may carry here; undefined for anything else. */
+export const sniff = (data: Buffer) => {
+  if (data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+  if (data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  if (/^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1"))) return "image/gif";
+  return undefined;
+};
 
 const dataUrl = (block: { data: string; mimeType: string }) => `data:${block.mimeType};base64,${block.data}`;
 /** `image/*` in lower case, which is what the file extension lookup expects; anything else is not an image. */
@@ -126,7 +139,7 @@ export function buildRequest(model: ImageModel<string>, context: ImagesContext, 
       },
     };
   }
-  const body = { model: model.id, prompt, n: 1, size: imagesSize(options) };
+  const body = { model: model.id, prompt, n: 1, size: imagesSize(options, model.id) };
   if (images.length) return { path: "/images/edits", body: { ...body, images: images.map((image) => ({ image_url: dataUrl(image) })) } };
   const useResponseFormat = !/^gpt-image(?:-|$)/i.test(model.id);
   return { path: "/images/generations", body: useResponseFormat ? { ...body, response_format: "b64_json" } : body };
@@ -249,13 +262,20 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
     const response = await (options?.fetch ?? fetch)(`${model.baseUrl.replace(/\/+$/, "")}${request.path}`, { method: "POST", headers, body: JSON.stringify(payload), signal });
     await options?.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
     const text = await readBoundedText(response);
-    let body: any;
+    let body: unknown;
     try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`); }
-    if (!response.ok) throw new Error(body?.error?.message ?? `HTTP ${response.status}`);
-    result.output = parseResponse(model, body);
-    const usage = parseUsage(body?.usage);
+    const reply = body && typeof body === "object" ? body as { error?: { message?: unknown }; usage?: unknown; id?: unknown } : {};
+    if (!response.ok) throw new Error(typeof reply.error?.message === "string" ? reply.error.message : `HTTP ${response.status}`);
+    // Only what a viewer takes as an image is kept: the bytes decide the type, not the provider's label.
+    result.output = parseResponse(model, body).map((block) => {
+      if (block.type !== "image") return block;
+      const actual = sniff(Buffer.from(block.data, "base64"));
+      if (!actual) throw new Error(`${model.id} returned a file that is not a PNG, JPEG, WebP or GIF image.`);
+      return { ...block, mimeType: actual };
+    });
+    const usage = parseUsage(reply.usage);
     if (!result.output.some((block) => block.type === "image")) throw new Error(`${model.id} returned no image.`);
-    return { ...result, ...(usage ? { usage } : {}), ...(body?.id ? { responseId: body.id } : {}) };
+    return { ...result, ...(usage ? { usage } : {}), ...(typeof reply.id === "string" && reply.id ? { responseId: reply.id } : {}) };
   } catch (error) {
     return { ...result, stopReason: options?.signal?.aborted ? "aborted" : "error", errorMessage: error instanceof Error ? error.message : String(error) };
   }

@@ -64,6 +64,25 @@ test("/images sizes: WxH wins, ratios pick the nearest shape", () => {
   assert.equal(imagesSize({ aspectRatio: "16:9" }), "1536x1024");
   assert.equal(imagesSize({ aspectRatio: "9:16" }), "1024x1536");
   assert.equal(imagesSize({ aspectRatio: "16:9", size: "1024x1024" }), "1024x1024");
+  assert.deepEqual(["16:9", "9:16", "1:1"].map((aspectRatio) => imagesSize({ aspectRatio }, "dall-e-3")), ["1792x1024", "1024x1792", "1024x1024"]);
+  assert.equal(imagesSize({ aspectRatio: "16:9" }, "dall-e-2"), "1024x1024");
+});
+
+test("generateImages keeps PNG, JPEG, WebP and GIF by their bytes, refuses other files, and reads an error body that is not an object", async () => {
+  const reply = (b64: string) => (async () => new Response(JSON.stringify({ data: [{ b64_json: b64, mime_type: "image/png" }] }))) as typeof fetch;
+  const input = { input: [{ type: "text" as const, text: "x" }] };
+  const png = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64")) });
+  assert.equal(png.stopReason, "stop");
+  const gifLabelledPng = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from("GIF89a..").toString("base64")) });
+  assert.equal(gifLabelledPng.output[0].type === "image" && gifLabelledPng.output[0].mimeType, "image/gif");
+  for (const bytes of ["<svg xmlns='http://www.w3.org/2000/svg'/>", "%PDF-1.7", "BM123456"]) {
+    const refused = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from(bytes).toString("base64")) });
+    assert.deepEqual([refused.stopReason, /not a PNG, JPEG, WebP or GIF/.test(refused.errorMessage ?? "")], ["error", true], bytes);
+  }
+  const odd = await generateImages(model(IMAGES_API), input, { fetch: (async () => new Response(JSON.stringify({ error: "plain text" }), { status: 500 })) as typeof fetch });
+  assert.deepEqual([odd.stopReason, odd.errorMessage], ["error", "HTTP 500"]);
+  const nonString = await generateImages(model(IMAGES_API), input, { fetch: (async () => new Response(JSON.stringify({ error: { message: { a: 1 } } }), { status: 500 })) as typeof fetch });
+  assert.equal(nonString.errorMessage, "HTTP 500");
 });
 
 test("requests: generations without input images, edits with them, chat with modalities", () => {
@@ -89,7 +108,7 @@ test("generateImages sends the key, and reports HTTP errors and empty answers wi
   let seen: { url: string; auth: string | null } | undefined;
   const ok = (async (url: string, init: RequestInit) => {
     seen = { url, auth: new Headers(init.headers).get("authorization") };
-    return new Response(JSON.stringify({ data: [{ b64_json: "QQ" }] }));
+    return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgo=" }] }));
   }) as typeof fetch;
   const done = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, { apiKey: "k", fetch: ok });
   assert.equal(done.stopReason, "stop");
@@ -236,7 +255,7 @@ test("generate: takes the OpenAI-style chat model's URL and key, lets the caller
   const ctx: any = { ui: { notify() {} }, modelRegistry: { getModelsOfType: () => [other, chat], getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { "x-a": "provider", "x-b": "provider" } }) } };
   await handlers.session_start({}, ctx);
   let seen: { url: string; headers: Headers } | undefined;
-  const fetcher = (async (url: string, init: RequestInit) => { seen = { url, headers: new Headers(init.headers) }; return new Response(JSON.stringify({ data: [{ b64_json: "QQ" }] })); }) as typeof fetch;
+  const fetcher = (async (url: string, init: RequestInit) => { seen = { url, headers: new Headers(init.headers) }; return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgo=" }] })); }) as typeof fetch;
   const registered = { ...model(IMAGES_API), id: "proxy/gpt-image-1" };
   const result = await providers.at(-1).images[IMAGES_API].generateImages(registered, { input: [{ type: "text", text: "x" }] }, { headers: { "x-a": "caller" }, fetch: fetcher });
   assert.equal(result.stopReason, "stop");
@@ -307,7 +326,7 @@ test("onPayload can change the request body, the usage is parsed, and a data URL
       fetch: (async (_url: string, init: RequestInit) => {
         sentBody = JSON.parse(String(init.body));
         return new Response(JSON.stringify({
-          data: [{ b64_json: "data:image/webp;base64,UklGRg==" }],
+          data: [{ b64_json: "data:image/webp;base64,UklGRgAAAABXRUJQ" }],
           usage: { input_tokens: 10, output_tokens: 50, total_tokens: 60 },
         }));
       }) as typeof fetch,
@@ -316,7 +335,7 @@ test("onPayload can change the request body, the usage is parsed, and a data URL
   assert.equal(sentBody.extra, 42);
   assert.equal(res.usage?.input, 10);
   assert.equal(res.usage?.output, 50);
-  assert.deepEqual(res.output, [{ type: "image", mimeType: "image/webp", data: "UklGRg==" }]);
+  assert.deepEqual(res.output, [{ type: "image", mimeType: "image/webp", data: "UklGRgAAAABXRUJQ" }]);
 });
 
 test("a chat response with array content and a string image_url yields its text and image", () => {
