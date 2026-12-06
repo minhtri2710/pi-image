@@ -29,5 +29,8 @@
     "extensions": [
       "./index.ts"
     ]
+  },
+  "dependencies": {
+    "@minhtri2710/pi-durable-shared": "^3.0.0"
   }
 }
