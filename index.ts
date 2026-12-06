@@ -1,4 +1,5 @@
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { parseModel } from "@minhtri2710/pi-durable-shared/model";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,10 +7,10 @@ import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@ea
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, sniff, readConfig, scanTargets, splitKey, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
+import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, sniff, readConfig, scanTargets, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
-const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const extForMime = (mime: string) => EXT[mime.toLowerCase()] ?? (/^image\/([a-z0-9]+)/i.exec(mime)?.[1]?.replace("jpeg", "jpg") || "png");
 const configFile = () => join(getAgentDir(), CONFIG_FILE);
 
@@ -151,7 +152,7 @@ export default function (pi: ExtensionAPI) {
 
   /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
   async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
-    const { provider, id } = splitKey(model.id);
+    const { provider, modelId: id } = parseModel(model.id)!;
     const chat = registry ? sourceChat(registry, provider) : undefined;
     const auth = chat ? await registry!.getApiKeyAndHeaders(chat) : undefined;
     if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no OpenAI-style chat model to take its credentials from` : (auth as { error: string }).error };
@@ -218,7 +219,7 @@ export default function (pi: ExtensionAPI) {
       const inputs = inputPaths.map((path) => readImage(ctx.cwd, path));
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
       if (result.usage) {
-        try { (pi as { appendUsage?: ExtensionAPI["appendUsage"] }).appendUsage?.({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}
+        try { pi.appendUsage({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}
       }
       if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${result.errorMessage ?? result.stopReason}`);
       const images = result.output.filter((block) => block.type === "image");

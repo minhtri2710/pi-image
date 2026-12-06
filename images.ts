@@ -1,6 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readJsonObject, writeJsonAtomic } from "@minhtri2710/pi-durable-shared/config-file";
+import { parseModel } from "@minhtri2710/pi-durable-shared/model";
 import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent, Usage } from "@earendil-works/pi-ai";
 
 /** Image models call `/images/generations` (or `/images/edits` with input images); chat models call `/chat/completions`. */
@@ -17,48 +16,27 @@ export type Config = { model?: string; models: Record<string, Kind> };
 const IMAGE_ID = /image|imagen|dall-e|flux/i;
 const kindOf = (id: string): Kind => (/gemini/i.test(id) ? "chat" : "images");
 export const SCANNED_APIS = new Set(["openai-completions", "openai-responses"]);
-const KEY = /^[^/\s]+\/\S+$/;
+/** A saved model key: provider/id with no whitespace. */
+const isKey = (key: string) => !/\s/.test(key) && parseModel(key) !== undefined;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
-export const splitKey = (key: string) => {
-  const slash = key.indexOf("/");
-  return { provider: key.slice(0, slash), id: key.slice(slash + 1) };
-};
 
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {
-  let text: string;
-  try { text = readFileSync(file, "utf8").replace(/^\uFEFF/, ""); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { models: {} };
-    throw error;
-  }
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} must be a JSON object`);
+  const parsed = readJsonObject(file);
+  if (!parsed) return { models: {} };
   const raw = parsed as { model?: unknown; models?: unknown };
   if (raw.models !== undefined && (!raw.models || typeof raw.models !== "object" || Array.isArray(raw.models))) throw new Error(`models in ${file} must be an object`);
   const models: Record<string, Kind> = {};
   for (const [key, kind] of Object.entries((raw.models ?? {}) as Record<string, unknown>)) {
-    if (!KEY.test(key) || (kind !== "images" && kind !== "chat")) throw new Error(`models in ${file} must map "provider/id" to "images" or "chat"`);
+    if (!isKey(key) || (kind !== "images" && kind !== "chat")) throw new Error(`models in ${file} must map "provider/id" to "images" or "chat"`);
     models[key] = kind;
   }
   if (raw.model !== undefined && (typeof raw.model !== "string" || !Object.hasOwn(models, raw.model))) throw new Error(`model in ${file} must be one of its models`);
   return { ...(typeof raw.model === "string" ? { model: raw.model } : {}), models };
 }
 
-/** Written beside the file and renamed over it, so a crash or a second Pi never leaves half a file. */
-export function writeConfig(file: string, config: Config) {
-  let target = file;
-  try { target = realpathSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  mkdirSync(dirname(target), { recursive: true });
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    renameSync(temporary, target);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    throw error;
-  }
-}
+export const writeConfig = (file: string, config: Config) => writeJsonAtomic(file, config);
 
 /** Providers a scan asks: with credentials and an OpenAI-style chat API, and no image models of their own. */
 export function scanTargets(available: readonly { provider: string; api: string }[], withImages: ReadonlySet<string>) {
@@ -71,7 +49,7 @@ export function candidates(found: Record<string, readonly string[]>, config: Con
   for (const [provider, ids] of Object.entries(found)) for (const id of ids) {
     const key = `${provider}/${id}`;
     // A key readConfig would refuse is never offered: saving it would make the file unreadable.
-    if (IMAGE_ID.test(id) && KEY.test(key) && !CONTROL.test(key)) all[key] = kindOf(id);
+    if (IMAGE_ID.test(id) && isKey(key) && !CONTROL.test(key)) all[key] = kindOf(id);
   }
   return Object.fromEntries(Object.entries({ ...all, ...config.models }).sort(([a], [b]) => a.localeCompare(b)));
 }
