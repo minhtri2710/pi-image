@@ -316,6 +316,26 @@ test("a gpt-image request omits response_format", () => {
   assert.equal("response_format" in request.body, false);
 });
 
+test("an edit asks for b64_json except from a gpt-image model, as a generation does", () => {
+  const input = [{ type: "text" as const, text: "cat" }, red];
+  for (const [id, expected] of [["dall-e-2", "b64_json"], ["gpt-image-1", undefined]] as const) {
+    const request = buildRequest({ ...model(IMAGES_API), id }, { input });
+    assert.equal(request.path, "/images/edits");
+    assert.equal((request.body as any).response_format, expected, id);
+  }
+});
+
+test("a reply that carries only image URLs fails naming that, not as an empty reply, and fetches nothing", async () => {
+  const urls = { data: [{ url: "http://x/a.png" }] };
+  assert.throws(() => parseResponse(model(IMAGES_API), urls), /image URL.*not fetched/);
+  const calls: string[] = [];
+  const reply = (async (url: string) => { calls.push(url); return new Response(JSON.stringify(urls)); }) as typeof fetch;
+  const result = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, { fetch: reply });
+  assert.match(result.errorMessage ?? "", /image URL/);
+  assert.doesNotMatch(result.errorMessage ?? "", /returned no image/);
+  assert.equal(calls.length, 1);
+});
+
 test("onPayload can change the request body, the usage is parsed, and a data URL is unwrapped", async () => {
   let sentBody: any;
   const res = await generateImages(

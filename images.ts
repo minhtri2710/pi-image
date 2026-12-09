@@ -117,10 +117,11 @@ export function buildRequest(model: ImageModel<string>, context: ImagesContext, 
       },
     };
   }
-  const body = { model: model.id, prompt, n: 1, size: imagesSize(options, model.id) };
-  if (images.length) return { path: "/images/edits", body: { ...body, images: images.map((image) => ({ image_url: dataUrl(image) })) } };
+  // gpt-image always answers b64_json and refuses response_format; the others reply with a URL unless asked.
   const useResponseFormat = !/^gpt-image(?:-|$)/i.test(model.id);
-  return { path: "/images/generations", body: useResponseFormat ? { ...body, response_format: "b64_json" } : body };
+  const body = { model: model.id, prompt, n: 1, size: imagesSize(options, model.id), ...(useResponseFormat ? { response_format: "b64_json" } : {}) };
+  if (images.length) return { path: "/images/edits", body: { ...body, images: images.map((image) => ({ image_url: dataUrl(image) })) } };
+  return { path: "/images/generations", body };
 }
 
 function parseUsage(raw: unknown): Usage | undefined {
@@ -186,7 +187,8 @@ export function parseResponse(model: ImageModel<string>, body: unknown): ImagesO
     }
     return out;
   }
-  return records(root?.data).flatMap((item) => {
+  const items = records(root?.data);
+  const images = items.flatMap((item) => {
     if (typeof item.b64_json !== "string" || !item.b64_json) return [];
     if (item.b64_json.startsWith("data:")) {
       const parsed = fromDataUrl(item.b64_json);
@@ -194,6 +196,9 @@ export function parseResponse(model: ImageModel<string>, body: unknown): ImagesO
     }
     return [{ type: "image" as const, data: item.b64_json, mimeType: imageMime(item.mime_type) ?? "image/png" }];
   });
+  // Not fetched: a URL is a request to an address the provider chose.
+  if (!images.length && items.some((item) => typeof item.url === "string" && item.url)) throw new Error(`${model.id} replied with an image URL, not b64_json; URL replies are not fetched.`);
+  return images;
 }
 
 const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
