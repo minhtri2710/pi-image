@@ -9,9 +9,10 @@ import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works
 import { Type } from "typebox";
 import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, sniff, readConfig, scanTargets, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
-const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
-const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
-const extForMime = (mime: string) => EXT[mime.toLowerCase()] ?? (/^image\/([a-z0-9]+)/i.exec(mime)?.[1]?.replace("jpeg", "jpg") || "png");
+/** The image types handled here, with the file extensions each goes by (the first names a saved file); a new type is added once. */
+const TYPES: Record<string, readonly string[]> = { "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/webp": ["webp"], "image/gif": ["gif"] };
+const MIME = Object.fromEntries(Object.entries(TYPES).flatMap(([mime, exts]) => exts.map((ext) => [`.${ext}`, mime])));
+const extForMime = (mime: string) => TYPES[mime.toLowerCase()]?.[0] ?? "png";
 const configFile = () => join(getAgentDir(), CONFIG_FILE);
 
 const MAX_INPUT = 20 * 1024 * 1024;
