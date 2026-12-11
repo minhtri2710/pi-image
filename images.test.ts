@@ -296,6 +296,21 @@ test("generate: a registered model whose id is not source/id fails as an error r
   assert.match(result.errorMessage, /noslash is not named source\/id/);
 });
 
+test("generate_image hands generate() the registry of its own call, not the one session_start saw", async (t) => {
+  const { tools, handlers, providers } = await imageSession(t, { models: { "proxy/m": "images" } });
+  const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
+  await handlers.session_start({}, { ui: { notify() {} }, modelRegistry: { getModelsOfType: () => [] } });
+  const used: string[] = [];
+  const ctx: any = { cwd: tmpdir(), ui: { notify() {} }, modelRegistry: {
+    getModelOfType: () => ({ ...model(IMAGES_API), provider: "pi-image", id: "proxy/m" }),
+    getModelsOfType: () => [chat],
+    getApiKeyAndHeaders: async () => { used.push("current"); return { ok: false, error: "stop here" }; },
+    generateImages: (m: any, c: any, o: any) => providers.at(-1).images[IMAGES_API].generateImages(m, c, o),
+  } };
+  await assert.rejects(tools.generate_image.execute("id", { prompt: "p" }, undefined, undefined, ctx), /stop here/);
+  assert.deepEqual(used, ["current"]);
+});
+
 test("/image-model: a pick that cannot be saved puts the list back, and /models answers of the wrong shape are reported", async (t) => {
   const { handlers, commands, file } = await imageSession(t, { models: { "proxy/old-image": "images" } });
   const chats = [{ provider: "proxy", api: "anthropic-messages", baseUrl: "http://wrong.invalid" }, { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" }];

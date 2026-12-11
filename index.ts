@@ -221,6 +221,8 @@ export default function (pi: ExtensionAPI) {
       const inputPaths = params.images ?? [];
       if (inputPaths.length > MAX_INPUT_IMAGES) throw new Error(`at most ${MAX_INPUT_IMAGES} input images are allowed`);
       const inputs = await Promise.all(inputPaths.map((path) => readImage(ctx.cwd, path)));
+      // generate() takes the source provider's credentials from this call's registry, not an earlier session's.
+      registry = ctx.modelRegistry;
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
       if (result.usage) {
         try { pi.appendUsage({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}
