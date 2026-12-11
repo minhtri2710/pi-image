@@ -31,6 +31,6 @@
     ]
   },
   "dependencies": {
-    "@minhtri2710/pi-durable-shared": "^3.1.1"
+    "@minhtri2710/pi-durable-shared": "^3.3.0"
   }
 }
