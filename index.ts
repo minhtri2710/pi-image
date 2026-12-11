@@ -154,7 +154,9 @@ export default function (pi: ExtensionAPI) {
 
   /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
   async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
-    const { provider, modelId: id } = parseModel(model.id)!;
+    const parsed = parseModel(model.id);
+    if (!parsed) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: `image model ${model.id} is not named source/id; pick it again with /image-model` };
+    const { provider, modelId: id } = parsed;
     const chat = registry ? sourceChat(registry, provider) : undefined;
     const auth = chat ? await registry!.getApiKeyAndHeaders(chat) : undefined;
     if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no OpenAI-style chat model to take its credentials from` : (auth as { error: string }).error };

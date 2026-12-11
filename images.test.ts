@@ -288,6 +288,14 @@ test("generate_image saves what the model returns in a private directory with it
   await assert.rejects(tools.generate_image.execute("id", { prompt: "p" }, undefined, undefined, ctx), /boom/);
 });
 
+test("generate: a registered model whose id is not source/id fails as an error result, not a crash", async (t) => {
+  const { handlers, providers } = await imageSession(t, { models: { "proxy/m": "images" } });
+  await handlers.session_start({}, { ui: { notify() {} }, modelRegistry: { getModelsOfType: () => [] } });
+  const result = await providers.at(-1).images[IMAGES_API].generateImages({ ...model(IMAGES_API), id: "noslash" }, { input: [{ type: "text", text: "x" }] });
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage, /noslash is not named source\/id/);
+});
+
 test("/image-model: a pick that cannot be saved puts the list back, and /models answers of the wrong shape are reported", async (t) => {
   const { handlers, commands, file } = await imageSession(t, { models: { "proxy/old-image": "images" } });
   const chats = [{ provider: "proxy", api: "anthropic-messages", baseUrl: "http://wrong.invalid" }, { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" }];
