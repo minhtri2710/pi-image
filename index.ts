@@ -1,4 +1,5 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, lstatSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { parseModel } from "@minhtri2710/pi-durable-shared/model";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -59,16 +60,16 @@ export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION
   }
 }
 /** An input image: a regular file (not a pipe that would block), at most 20 MiB, whose bytes start like the image its name says. */
-export function readImage(cwd: string, path: string): ImageContent {
+export async function readImage(cwd: string, path: string): Promise<ImageContent> {
   let cleaned = path.replace(/^@/, "").replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
   if (/^file:\/\//i.test(cleaned)) cleaned = fileURLToPath(cleaned);
   const file = resolve(cwd, cleaned.replace(/^~(?=\/|$)/, homedir()));
   const mimeType = MIME[extname(file).toLowerCase()];
   if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
-  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
   let data: Buffer;
   try {
-    const info = fstatSync(fd);
+    const info = await handle.stat();
     if (!info.isFile()) throw new Error(`${path}: not a regular file`);
     if (info.size > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
     // Read to the limit and no further: a file that grows, or reports size 0, cannot fill memory.
@@ -76,7 +77,7 @@ export function readImage(cwd: string, path: string): ImageContent {
     const chunks: Buffer[] = [];
     let total = 0;
     for (;;) {
-      const read = readSync(fd, scratch, 0, scratch.length, null);
+      const { bytesRead: read } = await handle.read(scratch, 0, scratch.length, null);
       if (!read) break;
       total += read;
       if (total > MAX_INPUT) throw new Error(`${path}: larger than 20 MiB`);
@@ -84,7 +85,7 @@ export function readImage(cwd: string, path: string): ImageContent {
     }
     data = Buffer.concat(chunks, total);
   } finally {
-    closeSync(fd);
+    await handle.close();
   }
   if (sniff(data) !== mimeType) throw new Error(`${path}: its contents are not ${mimeType}`);
   return { type: "image", mimeType, data: data.toString("base64") };
@@ -217,7 +218,7 @@ export default function (pi: ExtensionAPI) {
       const model = imageModel(ctx);
       const inputPaths = params.images ?? [];
       if (inputPaths.length > MAX_INPUT_IMAGES) throw new Error(`at most ${MAX_INPUT_IMAGES} input images are allowed`);
-      const inputs = inputPaths.map((path) => readImage(ctx.cwd, path));
+      const inputs = await Promise.all(inputPaths.map((path) => readImage(ctx.cwd, path)));
       const result = await ctx.modelRegistry.generateImages(model, { input: [{ type: "text", text: params.prompt }, ...inputs] }, { signal, aspectRatio: params.aspectRatio, size: params.size });
       if (result.usage) {
         try { pi.appendUsage({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}

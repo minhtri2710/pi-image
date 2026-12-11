@@ -126,11 +126,20 @@ test("input images: only regular files whose bytes match their extension", async
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
   writeFileSync(join(dir, "ok.png"), png);
   writeFileSync(join(dir, "fake.png"), "secret=1");
-  assert.deepEqual(readImage(dir, "ok.png"), { type: "image", mimeType: "image/png", data: png.toString("base64") });
-  assert.throws(() => readImage(dir, "fake.png"), /contents are not image\/png/);
-  assert.throws(() => readImage(dir, "."), /not a png/);
+  assert.deepEqual(await readImage(dir, "ok.png"), { type: "image", mimeType: "image/png", data: png.toString("base64") });
+  await assert.rejects(readImage(dir, "fake.png"), /contents are not image\/png/);
+  await assert.rejects(readImage(dir, "."), /not a png/);
   mkdirSync(join(dir, "d.png"));
-  assert.throws(() => readImage(dir, "d.png"), /not a regular file/);
+  await assert.rejects(readImage(dir, "d.png"), /not a regular file/);
+  // A file past the limit is refused before it is read; the read is asynchronous, so other work runs meanwhile.
+  writeFileSync(join(dir, "big.png"), Buffer.concat([png, Buffer.alloc(20 * 1024 * 1024)]));
+  let ticked = false;
+  setImmediate(() => { ticked = true; });
+  await assert.rejects(readImage(dir, "big.png"), /larger than 20 MiB/);
+  const reading = readImage(dir, "ok.png");
+  assert.ok(reading instanceof Promise);
+  await reading;
+  assert.ok(ticked);
 });
 
 test("pruneOldImageDirs removes only old pi-image directories containing generated images, never symlinks or foreign files", async (t) => {
@@ -380,11 +389,11 @@ test("a chat response with a choice error or a content filter throws", () => {
   assert.throws(() => parseResponse(model(CHAT_API), { choices: [{ finish_reason: "content_filter", message: { content: "" } }] }), /content_filter/);
 });
 
-test("readImage normalizes @, file:// and Unicode spaces", (t) => {
+test("readImage normalizes @, file:// and Unicode spaces", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-img-read-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
   writeFileSync(join(dir, "my cat.png"), pngBytes);
-  assert.equal(readImage(dir, "@my\u00a0cat.png").mimeType, "image/png");
-  assert.equal(readImage(dir, `file://${join(dir, "my cat.png")}`).mimeType, "image/png");
+  assert.equal((await readImage(dir, "@my\u00a0cat.png")).mimeType, "image/png");
+  assert.equal((await readImage(dir, `file://${join(dir, "my cat.png")}`)).mimeType, "image/png");
 });
