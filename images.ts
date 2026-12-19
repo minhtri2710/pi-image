@@ -21,6 +21,12 @@ const isKey = (key: string) => !/\s/.test(key) && parseModel(key) !== undefined;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 
+export const flattenError = (text: string) =>
+  text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ")
+    .trim();
+
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {
   const parsed = readJsonObject(file);
@@ -246,9 +252,9 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
     await options?.onResponse?.({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
     const text = await readBoundedText(response);
     let body: unknown;
-    try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`); }
+    try { body = JSON.parse(text); } catch { throw new Error(`HTTP ${response.status}: ${flattenError(text.slice(0, 300))}`); }
     const reply = body && typeof body === "object" ? body as { error?: { message?: unknown }; usage?: unknown; id?: unknown } : {};
-    if (!response.ok) throw new Error(typeof reply.error?.message === "string" ? reply.error.message : `HTTP ${response.status}`);
+    if (!response.ok) throw new Error(typeof reply.error?.message === "string" ? flattenError(reply.error.message) : `HTTP ${response.status}`);
     // Only what a viewer takes as an image is kept: the bytes decide the type, not the provider's label.
     result.output = parseResponse(model, body).map((block) => {
       if (block.type !== "image") return block;
@@ -260,6 +266,6 @@ export async function generateImages(model: ImageModel<string>, context: ImagesC
     if (!result.output.some((block) => block.type === "image")) throw new Error(`${model.id} returned no image.`);
     return { ...result, ...(usage ? { usage } : {}), ...(typeof reply.id === "string" && reply.id ? { responseId: reply.id } : {}) };
   } catch (error) {
-    return { ...result, stopReason: options?.signal?.aborted ? "aborted" : "error", errorMessage: error instanceof Error ? error.message : String(error) };
+    return { ...result, stopReason: options?.signal?.aborted ? "aborted" : "error", errorMessage: flattenError(error instanceof Error ? error.message : String(error)) };
   }
 }

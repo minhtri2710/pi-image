@@ -167,7 +167,9 @@ test("pruneOldImageDirs removes only old pi-image directories containing generat
   utimesSync(stale, old, old);
   utimesSync(foreign, old, old);
   utimesSync(outside, old, old);
-  pruneOldImageDirs(root);
+  const pruning = pruneOldImageDirs(root);
+  assert.ok(pruning instanceof Promise);
+  await pruning;
   assert.equal(existsSync(stale), false);
   assert.equal(existsSync(recent), true);
   assert.equal(existsSync(loose), true);
@@ -419,4 +421,89 @@ test("readImage normalizes @, file:// and Unicode spaces", async (t) => {
   writeFileSync(join(dir, "my cat.png"), pngBytes);
   assert.equal((await readImage(dir, "@my\u00a0cat.png")).mimeType, "image/png");
   assert.equal((await readImage(dir, `file://${join(dir, "my cat.png")}`)).mimeType, "image/png");
+});
+
+test("generateImages and /image-model flatten control chars in upstream error snippets", async (t) => {
+  const rawSnippet = "bad\u001b]0;pwn\u0007\n\u001b[31m\u202eupstream\r\nerror";
+  const failed = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, {
+    fetch: (async () => new Response(rawSnippet, { status: 502 })) as typeof fetch,
+  });
+  assert.equal(failed.stopReason, "error");
+  assert.equal(failed.errorMessage, "HTTP 502: bad upstream error");
+
+  const { handlers, commands } = await imageSession(t, { models: { "proxy/old-image": "images" } });
+  const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
+  let shown: any;
+  const ctx: any = {
+    mode: "tui",
+    modelRegistry: { getAvailableOfType: async () => [chat], getModelsOfType: (type: string) => (type === "chat" ? [chat] : []), getApiKeyAndHeaders: async () => ({ ok: false, error: rawSnippet }) },
+    ui: { notify() {}, setStatus() {}, custom: async (factory: any) => { shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
+  };
+  await handlers.session_start({}, ctx);
+  await commands["image-model"].handler("", ctx);
+  const screen = shown.render(400).join(" ").replace(/\s+/g, " ");
+  assert.match(screen, /Not scanned: proxy: bad upstream error/);
+  assert.doesNotMatch(screen, /\u001b\]0;pwn|\u202e/);
+});
+
+test("generate_image prunes at most once per session, cleans up dir on partial write failure, and session_shutdown clears registry", async (t) => {
+  const { realpathSync } = await import("node:fs");
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const fs = createRequire(import.meta.url)("node:fs");
+  const fsp = createRequire(import.meta.url)("node:fs/promises");
+  const origReaddir = fsp.readdir;
+  const origWriteFileSync = fs.writeFileSync;
+  const realTmp = realpathSync(tmpdir());
+  let readdirCalls = 0;
+  fsp.readdir = async (...args: any[]) => {
+    if (args[0] === realTmp || args[0] === tmpdir()) readdirCalls++;
+    return origReaddir(...args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsp.readdir = origReaddir; fs.writeFileSync = origWriteFileSync; syncBuiltinESMExports(); });
+
+  const { tools, handlers, providers } = await imageSession(t, { models: { "proxy/m": "images" } });
+  const img = { type: "image", mimeType: "image/png", data: Buffer.from("ok").toString("base64") };
+  let answer: any = { stopReason: "stop", output: [img] };
+  const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
+  const ctx: any = {
+    cwd: tmpdir(),
+    ui: { notify() {} },
+    modelRegistry: {
+      getModelOfType: () => ({ provider: "pi-image", id: "proxy/m" }),
+      getModelsOfType: () => [chat],
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+      generateImages: async () => answer,
+    },
+  };
+  await handlers.session_start({}, ctx);
+  const first = await tools.generate_image.execute("1", { prompt: "a" }, undefined, undefined, ctx);
+  const second = await tools.generate_image.execute("2", { prompt: "b" }, undefined, undefined, ctx);
+  t.after(() => {
+    rmSync(dirname(first.details.paths[0]), { recursive: true, force: true });
+    rmSync(dirname(second.details.paths[0]), { recursive: true, force: true });
+  });
+  assert.equal(readdirCalls, 1, "pruneOldImageDirs ran once for the session");
+
+  // Partial write failure removes the newly created temp directory.
+  let writes = 0;
+  let failedDir = "";
+  fs.writeFileSync = (file: string, ...rest: any[]) => {
+    if (String(file).includes("pi-image-")) {
+      writes++;
+      if (writes === 2) { failedDir = dirname(file); throw new Error("disk full"); }
+    }
+    return origWriteFileSync(file, ...rest);
+  };
+  syncBuiltinESMExports();
+  answer = { stopReason: "stop", output: [img, img] };
+  await assert.rejects(tools.generate_image.execute("3", { prompt: "c" }, undefined, undefined, ctx), /disk full/);
+  assert.ok(failedDir, "captured failed temp dir");
+  assert.equal(existsSync(failedDir), false, "partial temp dir was removed");
+
+  // session_shutdown clears registry so subsequent generate() cannot reuse stale credentials.
+  await handlers.session_shutdown({}, ctx);
+  const afterShutdown = await providers.at(-1).images[IMAGES_API].generateImages({ ...model(IMAGES_API), id: "proxy/m" }, { input: [{ type: "text", text: "x" }] });
+  assert.equal(afterShutdown.stopReason, "error");
+  assert.match(afterShutdown.errorMessage ?? "", /no OpenAI-style chat model/);
 });

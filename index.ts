@@ -1,5 +1,5 @@
-import { constants as fsConstants, lstatSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { constants as fsConstants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstat, open, readdir, realpath, rmdir, unlink } from "node:fs/promises";
 import { parseModel } from "@minhtri2710/pi-durable-shared/model";
 import { homedir, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -8,7 +8,7 @@ import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@ea
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, generateImages, readBoundedText, sniff, readConfig, scanTargets, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
+import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, flattenError, generateImages, readBoundedText, sniff, readConfig, scanTargets, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
 
 /** The image types handled here, with the file extensions each goes by (the first names a saved file); a new type is added once. */
 const TYPES: Record<string, readonly string[]> = { "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/webp": ["webp"], "image/gif": ["gif"] };
@@ -27,33 +27,33 @@ const OUTPUT_FILE_NAME = /^\d+\.(?:png|jpg|webp|gif)$/;
  * Removes `pi-image-*` temp directories older than `retentionMs` inside `root`, only when the directory is a real
  * direct child of `root` and contains only regular generated image files (`1.png`, ...); never follows symlinks.
  */
-export function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION_MS) {
-  const realRoot = realpathSync(root);
+export async function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RETENTION_MS) {
+  const realRoot = await realpath(root);
   const cutoff = Date.now() - retentionMs;
   const uid = process.getuid?.();
-  for (const name of readdirSync(realRoot)) {
+  for (const name of await readdir(realRoot)) {
     if (!TEMP_DIR_NAME.test(name)) continue;
     const dir = join(realRoot, name);
     let info;
-    try { info = lstatSync(dir); } catch { continue; }
+    try { info = await lstat(dir); } catch { continue; }
     // /tmp is shared: only a private directory of this user is ours to empty.
     if (info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs >= cutoff || (uid !== undefined && info.uid !== uid) || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) continue;
     let entries: string[];
-    try { entries = readdirSync(dir); } catch { continue; }
+    try { entries = await readdir(dir); } catch { continue; }
     const files: string[] = [];
     let safe = true;
     for (const entry of entries) {
       if (!OUTPUT_FILE_NAME.test(entry)) { safe = false; break; }
       const file = join(dir, entry);
       let fileInfo;
-      try { fileInfo = lstatSync(file); } catch { safe = false; break; }
+      try { fileInfo = await lstat(file); } catch { safe = false; break; }
       if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) { safe = false; break; }
       files.push(file);
     }
     if (!safe) continue;
     try {
-      for (const file of files) unlinkSync(file);
-      rmdirSync(dir);
+      for (const file of files) await unlink(file);
+      await rmdir(dir);
     } catch {
       // Best effort: never block image generation on temp cleanup.
     }
@@ -118,7 +118,7 @@ async function scan(ctx: ExtensionContext) {
   const found: Record<string, string[]> = {};
   const failed: string[] = [];
   await Promise.all(scanTargets(available, withImages).map(async (provider) => {
-    try { found[provider] = await listModelIds(ctx, provider, AbortSignal.timeout(10_000)); } catch (error) { failed.push(`${provider}: ${(error as Error).message}`); }
+    try { found[provider] = await listModelIds(ctx, provider, AbortSignal.timeout(10_000)); } catch (error) { failed.push(`${provider}: ${flattenError((error as Error).message)}`); }
   }));
   return { found, failed };
 }
@@ -151,6 +151,7 @@ export default function (pi: ExtensionAPI) {
   let config: Config = { models: {} };
   /** The latest session's registry: each generation takes the source provider's credentials from it at request time. */
   let registry: ExtensionContext["modelRegistry"] | undefined;
+  let pruneTask: Promise<void> | undefined;
 
   /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
   async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
@@ -179,14 +180,20 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     registry = ctx.modelRegistry;
-    try { config = readConfig(configFile()); } catch (error) { config = { models: {} }; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }
+    pruneTask = undefined;
+    try { config = readConfig(configFile()); } catch (error) { config = { models: {} }; ctx.ui.notify(`pi-image: ${flattenError((error as Error).message)}`, "error"); }
     apply();
+  });
+
+  pi.on("session_shutdown", () => {
+    registry = undefined;
+    pruneTask = undefined;
   });
 
   /** Rereads pi-image.json, so an edit made since session_start is neither lost nor kept as an old error. */
   function reload(ctx: ExtensionContext) {
     try { config = readConfig(configFile()); return true; } catch (error) {
-      ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${(error as Error).message}`, "error");
+      ctx.ui.notify(`pi-image: fix ${configFile()} first, so picks do not overwrite it: ${flattenError((error as Error).message)}`, "error");
       return false;
     }
   }
@@ -227,17 +234,23 @@ export default function (pi: ExtensionAPI) {
       if (result.usage) {
         try { pi.appendUsage({ kind: "image", provider: result.provider ?? model.provider, model: result.model ?? model.id, usage: result.usage }); } catch {}
       }
-      if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${result.errorMessage ?? result.stopReason}`);
+      if (result.stopReason !== "stop") throw new Error(`${model.provider}/${model.id}: ${flattenError(result.errorMessage ?? result.stopReason)}`);
       const images = result.output.filter((block) => block.type === "image");
-      // Best effort: remove week-old pi-image-* temp directories left by earlier runs.
-      try { pruneOldImageDirs(); } catch {}
+      // Best effort, at most once per session: remove week-old pi-image-* temp directories left by earlier runs.
+      await (pruneTask ??= pruneOldImageDirs().catch(() => {}));
       // A private directory per call: names never clash between parallel calls, and no one else can read or swap them.
       const dir = images.length ? mkdtempSync(join(tmpdir(), "pi-image-")) : "";
-      const paths = images.map((image, index) => {
-        const path = join(dir, `${index + 1}.${extForMime(image.mimeType)}`);
-        writeFileSync(path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
-        return path;
-      });
+      const paths: string[] = [];
+      try {
+        for (const [index, image] of images.entries()) {
+          const path = join(dir, `${index + 1}.${extForMime(image.mimeType)}`);
+          writeFileSync(path, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
+          paths.push(path);
+        }
+      } catch (error) {
+        if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+        throw error;
+      }
       const text = result.output.flatMap((block) => (block.type === "text" ? [block.text] : []));
       return {
         content: [{ type: "text" as const, text: [`${model.provider}/${model.id} made ${paths.length} image(s): ${paths.join(", ")}`, ...text].join("\n") }, ...images],
@@ -257,14 +270,14 @@ export default function (pi: ExtensionAPI) {
       if (!reload(ctx)) return;
       apply();
       const items = candidates(found, config);
-      if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${failed.join("; ")}` : ""}`, "warning"); return; }
-      const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${failed.join("; ")}` : ""}`;
+      if (!Object.keys(items).length) { ctx.ui.notify(`No image model found.${failed.length ? ` ${flattenError(failed.join("; "))}` : ""}`, "warning"); return; }
+      const hint = `Saved to ${configFile()}. on: registered in Pi, for codemode's models.generateImages; default: what generate_image uses (else the first on).${failed.length ? ` Not scanned: ${flattenError(failed.join("; "))}` : ""}`;
       await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
         const view: ImageModelView = new ImageModelView(hint, items, config, tui.terminal?.rows ?? 24, (text) => theme.fg("border", text), (key, kind, choice) => {
           if (!reload(ctx)) { view.show(config, Object.keys(items)); tui.requestRender(); return; }
           const before = config;
           config = choose(config, key, kind, choice);
-          try { writeConfig(configFile(), config); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${(error as Error).message}`, "error"); }
+          try { writeConfig(configFile(), config); } catch (error) { config = before; ctx.ui.notify(`pi-image: ${flattenError((error as Error).message)}`, "error"); }
           apply();
           view.show(config, Object.keys(items));
           tui.requestRender();
