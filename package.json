@@ -7,6 +7,9 @@
     "pi-package"
   ],
   "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=1.10.0",
     "@earendil-works/pi-coding-agent": ">=1.10.0",
@@ -22,8 +25,9 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node --test *.test.ts",
-    "typecheck": "tsc -p ."
+    "test": "npm run lint:state && node --test *.test.ts",
+    "typecheck": "tsc -p .",
+    "lint:state": "pi-lint-state"
   },
   "pi": {
     "extensions": [
