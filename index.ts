@@ -283,7 +283,7 @@ export default function (pi: ExtensionAPI) {
           tui.requestRender();
         }, () => done());
         return view;
-      });
+      }, { blocked: { kind: "question", message: "Configure image models" } });
     },
   });
 }

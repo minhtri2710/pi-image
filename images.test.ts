@@ -434,13 +434,15 @@ test("generateImages and /image-model flatten control chars in upstream error sn
   const { handlers, commands } = await imageSession(t, { models: { "proxy/old-image": "images" } });
   const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
   let shown: any;
+  let customOptions: any;
   const ctx: any = {
     mode: "tui",
     modelRegistry: { getAvailableOfType: async () => [chat], getModelsOfType: (type: string) => (type === "chat" ? [chat] : []), getApiKeyAndHeaders: async () => ({ ok: false, error: rawSnippet }) },
-    ui: { notify() {}, setStatus() {}, custom: async (factory: any) => { shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
+    ui: { notify() {}, setStatus() {}, custom: async (factory: any, options?: any) => { customOptions = options; shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
   };
   await handlers.session_start({}, ctx);
   await commands["image-model"].handler("", ctx);
+  assert.deepEqual(customOptions?.blocked, { kind: "question", message: "Configure image models" });
   const screen = shown.render(400).join(" ").replace(/\s+/g, " ");
   assert.match(screen, /Not scanned: proxy: bad upstream error/);
   assert.doesNotMatch(screen, /\u001b\]0;pwn|\u202e/);
