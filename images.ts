@@ -1,6 +1,7 @@
 import { readJsonObject, writeJsonAtomic } from "@minhtri2710/pi-durable-shared/config-file";
 import { parseModel } from "@minhtri2710/pi-durable-shared/model";
 import type { AssistantImages, ImageModel, ImagesContext, ImagesOptions, ImagesOutputContent, Usage } from "@earendil-works/pi-ai";
+import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 
 /** Image models call `/images/generations` (or `/images/edits` with input images); chat models call `/chat/completions`. */
 export const IMAGES_API = "pi-image-openai";
@@ -22,10 +23,7 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 
 export const flattenError = (text: string) =>
-  text
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ")
-    .trim();
+  replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 
 /** `<agent dir>/pi-image.json`; a missing file is an empty config. */
 export function readConfig(file: string): Config {
