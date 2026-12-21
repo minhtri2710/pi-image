@@ -86,12 +86,36 @@ export function imagesSize(options?: ImagesOptions, modelId = "") {
   return w > h ? "1536x1024" : "1024x1536";
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isPng(data: Buffer): boolean {
+  return data.length >= 16 && data.readUInt32BE(PNG_SIGNATURE.length) === 13 && data.subarray(12, 16).toString("latin1") === "IHDR";
+}
+
+function isAnimatedPng(data: Buffer): boolean {
+  let offset = PNG_SIGNATURE.length;
+  while (offset + 8 <= data.length) {
+    const chunkLength = data.readUInt32BE(offset);
+    const chunkType = data.subarray(offset + 4, offset + 8).toString("latin1");
+    if (chunkType === "acTL") return true;
+    if (chunkType === "IDAT") return false;
+    const nextOffset = offset + 8 + chunkLength + 4;
+    if (nextOffset <= offset || nextOffset > data.length) return false;
+    offset = nextOffset;
+  }
+  return false;
+}
+
 /** The image type the bytes begin as, for the types a file or a reply may carry here; undefined for anything else. */
 export const sniff = (data: Buffer) => {
-  if (data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
-  if (data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
-  if (/^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1"))) return "image/gif";
+  if (data.length >= PNG_SIGNATURE.length && data.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    return isPng(data) && !isAnimatedPng(data) ? "image/png" : undefined;
+  }
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return data[3] === 0xf7 ? undefined : "image/jpeg";
+  }
+  if (data.length >= 12 && data.subarray(0, 4).toString("latin1") === "RIFF" && data.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  if (data.length >= 6 && /^GIF8[79]a/.test(data.subarray(0, 6).toString("latin1"))) return "image/gif";
   return undefined;
 };
 
