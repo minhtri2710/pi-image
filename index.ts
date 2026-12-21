@@ -178,6 +178,10 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // Queue saved models at extension load so ModelRuntime sees them before session_start (other extensions' session_start handlers and pre-bind SDK callers).
+  try { config = readConfig(configFile()); } catch { config = { models: {} }; }
+  if (Object.keys(config.models).length) apply();
+
   pi.on("session_start", async (_event, ctx) => {
     registry = ctx.modelRegistry;
     pruneTask = undefined;

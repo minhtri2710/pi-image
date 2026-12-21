@@ -526,3 +526,27 @@ test("sniff rejects APNG, headerless PNG, and JPEG-LS to match Pi's mime.js", ()
   assert.equal(sniff(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
   assert.equal(sniff(Buffer.from([0xff, 0xd8, 0xff, 0xf7])), undefined, "JPEG-LS is rejected");
 });
+
+test("extension factory registers saved image models during load before session_start", async (t) => {
+  const { default: extension, PROVIDER } = await import("./index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pi-image-load-"));
+  const prior = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prior;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(join(dir, "pi-image.json"), JSON.stringify({ models: { "proxy/gpt-image-1": "images" } }));
+  const registered: [string, any][] = [];
+  extension({
+    on() {},
+    registerTool() {},
+    registerCommand() {},
+    registerProvider: (name: string, cfg: any) => { registered.push([name, cfg]); },
+    unregisterProvider() {},
+  } as any);
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0]![0], PROVIDER);
+  assert.deepEqual(registered[0]![1].models.map((m: any) => m.id), ["proxy/gpt-image-1"]);
+});
