@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ImageModel } from "@earendil-works/pi-ai";
-import { CHAT_API, IMAGES_API, buildRequest, readBoundedText, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, writeConfig, type Config } from "./images.ts";
+import { CHAT_API, IMAGES_API, buildRequest, readBoundedText, candidates, choiceOf, choose, generateImages, imagesSize, parseResponse, readConfig, scanTargets, sniff, writeConfig, type Config } from "./images.ts";
 import { readImage } from "./index.ts";
 
 const model = (api: string): ImageModel<string> => ({ type: "image", id: "m", name: "m", api, provider: "p", baseUrl: "http://x/v1/", input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } });
@@ -71,7 +71,7 @@ test("/images sizes: WxH wins, ratios pick the nearest shape", () => {
 test("generateImages keeps PNG, JPEG, WebP and GIF by their bytes, refuses other files, and reads an error body that is not an object", async () => {
   const reply = (b64: string) => (async () => new Response(JSON.stringify({ data: [{ b64_json: b64, mime_type: "image/png" }] }))) as typeof fetch;
   const input = { input: [{ type: "text" as const, text: "x" }] };
-  const png = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64")) });
+  const png = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]).toString("base64")) });
   assert.equal(png.stopReason, "stop");
   const gifLabelledPng = await generateImages(model(IMAGES_API), input, { fetch: reply(Buffer.from("GIF89a..").toString("base64")) });
   assert.equal(gifLabelledPng.output[0].type === "image" && gifLabelledPng.output[0].mimeType, "image/gif");
@@ -108,7 +108,7 @@ test("generateImages sends the key, and reports HTTP errors and empty answers wi
   let seen: { url: string; auth: string | null } | undefined;
   const ok = (async (url: string, init: RequestInit) => {
     seen = { url, auth: new Headers(init.headers).get("authorization") };
-    return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgo=" }] }));
+    return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgoAAAANSUhEUg==" }] }));
   }) as typeof fetch;
   const done = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "x" }] }, { apiKey: "k", fetch: ok });
   assert.equal(done.stopReason, "stop");
@@ -123,7 +123,7 @@ test("input images: only regular files whose bytes match their extension", async
   const { readImage } = await import("./index.ts");
   const dir = mkdtempSync(join(tmpdir(), "pi-image-"));
   t.after(() => rmSync(dir, { recursive: true }));
-  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
   writeFileSync(join(dir, "ok.png"), png);
   writeFileSync(join(dir, "fake.png"), "secret=1");
   assert.deepEqual(await readImage(dir, "ok.png"), { type: "image", mimeType: "image/png", data: png.toString("base64") });
@@ -266,7 +266,7 @@ test("generate: takes the OpenAI-style chat model's URL and key, lets the caller
   const ctx: any = { ui: { notify() {} }, modelRegistry: { getModelsOfType: () => [other, chat], getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k", headers: { "x-a": "provider", "x-b": "provider" } }) } };
   await handlers.session_start({}, ctx);
   let seen: { url: string; headers: Headers } | undefined;
-  const fetcher = (async (url: string, init: RequestInit) => { seen = { url, headers: new Headers(init.headers) }; return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgo=" }] })); }) as typeof fetch;
+  const fetcher = (async (url: string, init: RequestInit) => { seen = { url, headers: new Headers(init.headers) }; return new Response(JSON.stringify({ data: [{ b64_json: "iVBORw0KGgoAAAANSUhEUg==" }] })); }) as typeof fetch;
   const registered = { ...model(IMAGES_API), id: "proxy/gpt-image-1" };
   const result = await providers.at(-1).images[IMAGES_API].generateImages(registered, { input: [{ type: "text", text: "x" }] }, { headers: { "x-a": "caller" }, fetch: fetcher });
   assert.equal(result.stopReason, "stop");
@@ -417,7 +417,7 @@ test("a chat response with a choice error or a content filter throws", () => {
 test("readImage normalizes @, file:// and Unicode spaces", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-img-read-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
   writeFileSync(join(dir, "my cat.png"), pngBytes);
   assert.equal((await readImage(dir, "@my\u00a0cat.png")).mimeType, "image/png");
   assert.equal((await readImage(dir, `file://${join(dir, "my cat.png")}`)).mimeType, "image/png");
@@ -434,13 +434,15 @@ test("generateImages and /image-model flatten control chars in upstream error sn
   const { handlers, commands } = await imageSession(t, { models: { "proxy/old-image": "images" } });
   const chat = { provider: "proxy", api: "openai-completions", baseUrl: "http://proxy.invalid/v1" };
   let shown: any;
+  let customOptions: any;
   const ctx: any = {
     mode: "tui",
     modelRegistry: { getAvailableOfType: async () => [chat], getModelsOfType: (type: string) => (type === "chat" ? [chat] : []), getApiKeyAndHeaders: async () => ({ ok: false, error: rawSnippet }) },
-    ui: { notify() {}, setStatus() {}, custom: async (factory: any) => { shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
+    ui: { notify() {}, setStatus() {}, custom: async (factory: any, options?: any) => { customOptions = options; shown = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, text: string) => text }, undefined, () => {}); } },
   };
   await handlers.session_start({}, ctx);
   await commands["image-model"].handler("", ctx);
+  assert.deepEqual(customOptions?.blocked, { kind: "question", message: "Configure image models" });
   const screen = shown.render(400).join(" ").replace(/\s+/g, " ");
   assert.match(screen, /Not scanned: proxy: bad upstream error/);
   assert.doesNotMatch(screen, /\u001b\]0;pwn|\u202e/);
@@ -506,4 +508,45 @@ test("generate_image prunes at most once per session, cleans up dir on partial w
   const afterShutdown = await providers.at(-1).images[IMAGES_API].generateImages({ ...model(IMAGES_API), id: "proxy/m" }, { input: [{ type: "text", text: "x" }] });
   assert.equal(afterShutdown.stopReason, "error");
   assert.match(afterShutdown.errorMessage ?? "", /no OpenAI-style chat model/);
+});
+
+test("sniff rejects APNG, headerless PNG, and JPEG-LS to match Pi's mime.js", () => {
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    return Buffer.concat([len, Buffer.from(type, "latin1"), data, Buffer.alloc(4)]);
+  };
+  const ihdr = chunk("IHDR", Buffer.alloc(13));
+  const idat = chunk("IDAT", Buffer.alloc(1));
+  const actl = chunk("acTL", Buffer.alloc(8));
+  assert.equal(sniff(Buffer.concat([pngSig, ihdr, idat])), "image/png");
+  assert.equal(sniff(Buffer.concat([pngSig, ihdr, actl, idat])), undefined, "APNG is rejected");
+  assert.equal(sniff(pngSig), undefined, "PNG without IHDR is rejected");
+  assert.equal(sniff(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
+  assert.equal(sniff(Buffer.from([0xff, 0xd8, 0xff, 0xf7])), undefined, "JPEG-LS is rejected");
+});
+
+test("extension factory registers saved image models during load before session_start", async (t) => {
+  const { default: extension, PROVIDER } = await import("./index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pi-image-load-"));
+  const prior = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prior;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(join(dir, "pi-image.json"), JSON.stringify({ models: { "proxy/gpt-image-1": "images" } }));
+  const registered: [string, any][] = [];
+  extension({
+    on() {},
+    registerTool() {},
+    registerCommand() {},
+    registerProvider: (name: string, cfg: any) => { registered.push([name, cfg]); },
+    unregisterProvider() {},
+  } as any);
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0]![0], PROVIDER);
+  assert.deepEqual(registered[0]![1].models.map((m: any) => m.id), ["proxy/gpt-image-1"]);
 });
