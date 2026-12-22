@@ -414,13 +414,35 @@ test("a chat response with a choice error or a content filter throws", () => {
   assert.throws(() => parseResponse(model(CHAT_API), { choices: [{ finish_reason: "content_filter", message: { content: "" } }] }), /content_filter/);
 });
 
-test("readImage normalizes @, file:// and Unicode spaces", async (t) => {
+test("readImage finds the file Pi's read would: @ is literal, file:// and Unicode spaces", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-img-read-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
   writeFileSync(join(dir, "my cat.png"), pngBytes);
-  assert.equal((await readImage(dir, "@my\u00a0cat.png")).mimeType, "image/png");
+  writeFileSync(join(dir, "@dog.png"), pngBytes);
+  assert.equal((await readImage(dir, "@dog.png")).mimeType, "image/png");
+  assert.equal((await readImage(dir, "my\u00a0cat.png")).mimeType, "image/png");
   assert.equal((await readImage(dir, `file://${join(dir, "my cat.png")}`)).mimeType, "image/png");
+});
+
+test("readImage keeps a leading @ and prefers a name's own Unicode space to a plain one", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-img-spell-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const png = (tag: string) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]), Buffer.from(tag)]);
+  const read = async (path: string) => Buffer.from((await readImage(dir, path)).data, "base64");
+  mkdirSync(join(dir, "@assets"));
+  mkdirSync(join(dir, "assets"));
+  writeFileSync(join(dir, "@assets", "logo.png"), png("at"));
+  writeFileSync(join(dir, "assets", "logo.png"), png("bare"));
+  writeFileSync(join(dir, "assets", "only.png"), png("only"));
+  assert.deepEqual(await read("@assets/logo.png"), png("at"));
+  await assert.rejects(readImage(dir, "@assets/only.png"), { code: "ENOENT" });
+
+  writeFileSync(join(dir, "a\u00a0b.png"), png("nbsp"));
+  assert.deepEqual(await read("a\u00a0b.png"), png("nbsp"));
+  writeFileSync(join(dir, "a b.png"), png("plain"));
+  assert.deepEqual(await read("a\u00a0b.png"), png("nbsp"));
+  assert.deepEqual(await read("a\u3000b.png"), png("plain"));
 });
 
 test("generateImages and /image-model flatten control chars in upstream error snippets", async (t) => {

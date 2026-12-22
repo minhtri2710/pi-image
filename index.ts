@@ -1,9 +1,9 @@
 import { constants as fsConstants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, open, readdir, realpath, rmdir, unlink } from "node:fs/promises";
 import { parseModel } from "@minhtri2710/pi-durable-shared/model";
-import { homedir, tmpdir } from "node:os";
-import { extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readPaths } from "@minhtri2710/pi-durable-shared/tool-paths";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
 import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
@@ -59,11 +59,24 @@ export async function pruneOldImageDirs(root = tmpdir(), retentionMs = IMAGE_RET
     }
   }
 }
+/** The file Pi's read would open: the first of its spellings that names an entry, else the path as written. */
+async function findAsRead(cwd: string, path: string) {
+  const places = readPaths(path, cwd);
+  for (const place of places) {
+    try {
+      await lstat(place);
+      return place;
+    } catch (error) {
+      // Only absence moves on; any other failure is left for open() to report.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return place;
+    }
+  }
+  return places[0];
+}
+
 /** An input image: a regular file (not a pipe that would block), at most 20 MiB, whose bytes start like the image its name says. */
 export async function readImage(cwd: string, path: string): Promise<ImageContent> {
-  let cleaned = path.replace(/^@/, "").replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
-  if (/^file:\/\//i.test(cleaned)) cleaned = fileURLToPath(cleaned);
-  const file = resolve(cwd, cleaned.replace(/^~(?=\/|$)/, homedir()));
+  const file = await findAsRead(cwd, path);
   const mimeType = MIME[extname(file).toLowerCase()];
   if (!mimeType) throw new Error(`${path}: not a png, jpg, webp or gif file`);
   const handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
