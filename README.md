@@ -1,22 +1,62 @@
 # pi-image
 
-Scans OpenAI-compatible providers for image models, saves selected models to `<agentDir>/pi-image.json` under a virtual `pi-image` provider, and registers a `generate_image` tool for generating or editing images.
+pi-image lets Pi make and edit pictures, using an image model from a service you already pay for.
+
+![The Image models screen: a list of image models from two services, one set to default, one to on and three to off](docs/images/image-model.png)
+
+## What you can do with it
+
+- **Ask for a picture.** An icon, an illustration, a mockup: describe it and Pi writes the prompt and makes it.
+- **Change a picture you have.** Point Pi at a file and say what to change.
+- **Combine pictures.** Give up to 16, for example one for the layout and one for the colors.
+- **Choose the model.** One screen lists the image models your services offer. You decide which ones Pi may use.
 
 ## Install
 
+You need Pi 1.11 or newer and Node 22.18 or newer.
+
+You also need a *provider* (a service that runs AI models) that Pi is set up to use, that speaks the OpenAI style of API and that offers image models. OpenAI with an API key is one. So is a compatible service you [added to Pi yourself](docs/reference.md#which-providers-are-scanned).
+
 ```sh
-pi install ~/Work/pi-extension/pi-image
+pi install https://github.com/minhtri2710/pi-image
 ```
 
-## Use
+Restart Pi.
 
-- `/image-model`: scans authenticated OpenAI-style chat providers (`openai-completions`, `openai-responses`) that do not already declare native image models, and opens a selector where each model can be set to `off`, `on` (registered under provider `pi-image`), or `default` (used by `generate_image`; otherwise the first `on` model). Picks are written atomically to `<agentDir>/pi-image.json` (mode `0600`). `/image-model` rereads the file each time it runs and on each pick, and refuses to overwrite a file that does not load (the list then shows the saved choices again).
-- `generate_image`: generates images or edits/combines up to 16 input images (`png`, `jpg`/`jpeg`, `webp`, `gif`, max 20 MiB each). Models with `gemini` in their id use `/chat/completions` with `modalities: ["image", "text"]`; other saved models use `/images/generations` or `/images/edits`. Generated images are saved with mode `0600` inside a private `pi-image-*` temp directory under `os.tmpdir()` and returned to the model.
+## Your first picture
 
-## Safety
+Open Pi and type:
 
-- Input images are opened via file descriptor (`O_RDONLY | O_NONBLOCK`), verified with `fstat` to be regular files within 20 MiB, and magic-byte sniffed against their extension before base64 encoding.
-- Provider credentials and base URLs are resolved from each model's source provider at request time; HTTP responses are bounded to 50 MiB.
-- Generating images best-effort prunes `pi-image-*` temp directories older than 7 days that contain only regular generated image files (never following symlinks).
+```text
+/image-model
+```
 
-Run checks with `npm run typecheck && npm test`.
+pi-image asks your providers which models they have and shows the ones that make images, as in the picture above. Move to a model and press `enter` until it says `default`. Press `escape` to close.
+
+Then ask in your own words:
+
+```text
+Draw a flat icon of a paper plane, blue on white, and save it as icon.png here.
+```
+
+Pi uses its new `generate_image` tool. The picture is saved in a temporary folder, and Pi can copy it where you want it.
+
+## The model screen
+
+| Setting | Meaning |
+| --- | --- |
+| `off` | Not used |
+| `on` | Saved and available in Pi |
+| `default` | The one `generate_image` uses |
+
+With no default, the first saved model is used. Type to search the list.
+
+## Good to know
+
+- **Pictures cost money.** Your provider charges each one to your account. Pi's cost total does not include it.
+- **Keep what you like.** Pictures sit in your system's temporary folder. pi-image deletes its own folders there when they are over seven days old, the next time you make a picture. Your system may clear them sooner.
+- **Your files are sent out.** A picture you ask Pi to change goes to the provider of the model.
+- **Some providers are left out.** If Pi already lists image models for a provider, as it does for OpenRouter, `/image-model` does not scan it.
+- **Input files** must be PNG, JPEG, WebP or GIF, up to 20 MiB each.
+
+Sizes, file paths, settings and error cases are in the [reference](docs/reference.md).
