@@ -8,7 +8,26 @@ import type { ImageContent, ImageModel, ImagesContext, ImagesOptions } from "@ea
 import { DynamicBorder, getAgentDir, getSettingsListTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SettingsList, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { API_OF, CHAT_API, CONFIG_FILE, IMAGES_API, SCANNED_APIS, candidates, choiceOf, choose, flattenError, generateImages, readBoundedText, sniff, readConfig, scanTargets, writeConfig, type Choice, type Config, type Kind } from "./images.ts";
+import {
+  API_OF,
+  CHAT_API,
+  CONFIG_FILE,
+  IMAGES_API,
+  SCANNED_APIS,
+  candidates,
+  choiceOf,
+  choose,
+  flattenError,
+  generateImages,
+  readBoundedText,
+  sniff,
+  readConfig,
+  scanTargets,
+  writeConfig,
+  type Choice,
+  type Config,
+  type Kind
+} from "./images.ts";
 
 /** The image types handled here, with the file extensions each goes by (the first names a saved file); a new type is added once. */
 const TYPES: Record<string, readonly string[]> = { "image/png": ["png"], "image/jpeg": ["jpg", "jpeg"], "image/webp": ["webp"], "image/gif": ["gif"] };
@@ -144,7 +163,13 @@ class ImageModelView {
   constructor(hint: string, items: Record<string, Kind>, config: Config, rows: number, border: (text: string) => string, onChange: (key: string, kind: Kind, choice: Choice) => void, done: () => void) {
     this.border = new DynamicBorder(border);
     this.hint = hint;
-    const entries = Object.entries(items).map(([key, kind]) => ({ id: key, label: key, description: kind === "chat" ? "Answers on /chat/completions" : "Answers on /images/generations and /images/edits", currentValue: choiceOf(config, key), values: ["off", "on", "default"] }));
+    const entries = Object.entries(items).map(([key, kind]) => ({
+      id: key,
+      label: key,
+      description: kind === "chat" ? "Answers on /chat/completions" : "Answers on /images/generations and /images/edits",
+      currentValue: choiceOf(config, key),
+      values: ["off", "on", "default"]
+    }));
     this.list = new SettingsList(entries, Math.max(5, Math.min(entries.length, rows - 8)), getSettingsListTheme(), (key, value) => onChange(key, items[key], value as Choice), done, { enableSearch: true });
   }
   /** After a change: a new default demotes the old one. */
@@ -169,11 +194,31 @@ export default function (pi: ExtensionAPI) {
   /** One generation with the source provider's base URL, key and headers, resolved now so a changed key or URL is used. */
   async function generate(model: ImageModel<string>, context: ImagesContext, options?: ImagesOptions) {
     const parsed = parseModel(model.id);
-    if (!parsed) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: `image model ${model.id} is not named source/id; pick it again with /image-model` };
+    if (!parsed)
+      return {
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        output: [],
+        stopReason: "error" as const,
+        timestamp: Date.now(),
+        errorMessage: `image model ${model.id} is not named source/id; pick it again with /image-model`
+      };
     const { provider, modelId: id } = parsed;
     const chat = registry ? sourceChat(registry, provider) : undefined;
     const auth = chat ? await registry!.getApiKeyAndHeaders(chat) : undefined;
-    if (!chat || !auth?.ok) return { api: model.api, provider: model.provider, model: model.id, output: [], stopReason: "error" as const, timestamp: Date.now(), errorMessage: !chat ? `provider ${provider} has no OpenAI-style chat model to take its credentials from` : (auth as { error: string }).error };
+    if (!chat || !auth?.ok)
+      return {
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        output: [],
+        stopReason: "error" as const,
+        timestamp: Date.now(),
+        errorMessage: !chat
+          ? `provider ${provider} has no OpenAI-style chat model to take its credentials from`
+          : (auth as { error: string }).error
+      };
     // The caller's headers win over the provider's; the result keeps the `<source>/` prefix the model is registered under.
     return { ...await generateImages({ ...model, id, baseUrl: auth.baseUrl ?? chat.baseUrl }, context, { ...options, apiKey: auth.apiKey, headers: { ...auth.headers, ...options?.headers } }), model: model.id };
   }
@@ -186,7 +231,16 @@ export default function (pi: ExtensionAPI) {
       name: "pi-image",
       // The real credentials come from each model's source provider in generate(); this one only marks the provider configured.
       apiKey: "pi-image",
-      models: saved.map(([key, kind]) => ({ type: "image" as const, id: key, name: key, api: API_OF[kind], baseUrl: "http://pi-image.invalid", input: ["text" as const, "image" as const], output: (kind === "chat" ? ["text", "image"] : ["image"]) as ("text" | "image")[], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
+      models: saved.map(([key, kind]) => ({
+        type: "image" as const,
+        id: key,
+        name: key,
+        api: API_OF[kind],
+        baseUrl: "http://pi-image.invalid",
+        input: ["text" as const, "image" as const],
+        output: (kind === "chat" ? ["text", "image"] : ["image"]) as ("text" | "image")[],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+      })),
       images: { [IMAGES_API]: { generateImages: generate }, [CHAT_API]: { generateImages: generate } },
     });
   }
