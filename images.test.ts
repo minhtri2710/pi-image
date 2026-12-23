@@ -572,3 +572,11 @@ test("extension factory registers saved image models during load before session_
   assert.equal(registered[0]![0], PROVIDER);
   assert.deepEqual(registered[0]![1].models.map((m: any) => m.id), ["proxy/gpt-image-1"]);
 });
+
+test("cached prompt tokens are counted as cache reads, not as input too", async () => {
+  const usage = { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 80 }, completion_tokens: 40 };
+  const res = await generateImages(model(IMAGES_API), { input: [{ type: "text", text: "cat" }] }, {
+    fetch: (async () => new Response(JSON.stringify({ data: [{ b64_json: "UklGRgAAAABXRUJQ" }], usage }))) as typeof fetch,
+  });
+  assert.deepEqual([res.usage?.input, res.usage?.cacheRead, res.usage?.output, res.usage?.totalTokens], [20, 80, 40, 140]);
+});

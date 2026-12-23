@@ -157,13 +157,14 @@ function parseUsage(raw: unknown): Usage | undefined {
   const u = raw as Record<string, unknown>;
   const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined;
   const rec = (v: unknown) => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
-  const input = num(u.input_tokens) ?? num(u.prompt_tokens) ?? 0;
+  const prompt = num(u.input_tokens) ?? num(u.prompt_tokens) ?? 0;
   const output = num(u.output_tokens) ?? num(u.completion_tokens) ?? 0;
   const cacheRead = num(rec(u.input_tokens_details)?.cached_tokens) ?? num(rec(u.prompt_tokens_details)?.cached_tokens) ?? 0;
   const imageOutput = num(rec(u.output_tokens_details)?.image_tokens);
-  const totalTokens = num(u.total_tokens) ?? input + output;
+  const totalTokens = num(u.total_tokens) ?? prompt + output;
   return {
-    input,
+    // The prompt total includes the cached tokens, which Pi adds on its own.
+    input: Math.max(0, prompt - cacheRead),
     output,
     cacheRead,
     cacheWrite: 0,
